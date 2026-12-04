@@ -103,7 +103,8 @@ final class VersionRange
      * thing: compared on the last name segment ("vendor:product", "group:
      * artifact", "vendor/name" → the tail), case- and separator-insensitive,
      * one containing the other on a word boundary ("log4j" ~ "log4j-core",
-     * but "express" ≁ "expressvpn").
+     * but "express" ≁ "expressvpn"), or equal once separators are dropped
+     * ("tiny_file_manager" ~ "tinyfilemanager").
      */
     public static function sameProduct(string $product, string $packageName): bool
     {
@@ -122,8 +123,11 @@ final class VersionRange
         $within = fn (string $needle, string $haystack): bool => (bool) preg_match(
             '/(?<![a-z0-9])'.preg_quote($needle, '/').'(?![a-z0-9])/', $haystack,
         );
+        // The same name spelled with and without separators: the CPE
+        // "tiny_file_manager" and the package "tinyfilemanager".
+        $squashed = fn (string $value): string => str_replace(['-', '.'], '', $value);
 
-        return $within($a, $b) || $within($b, $a);
+        return $within($a, $b) || $within($b, $a) || $squashed($a) === $squashed($b);
     }
 
     /**

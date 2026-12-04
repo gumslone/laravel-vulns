@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.23.1
+
+### Fixed
+Reported with a patch by a consumer comparing a Black Duck SBOM export against these sources:
+CVE-2016-9840 (zlib, bundled in Boost < 1.78.0) was reported for Boost 1.83.0.
+
+- **CVE-Search / Vulnerability-Lookup: ranges carry their product.** NVD-shaped records
+  (the `fkie_nvd` feed) were turned into untagged ranges, so every product in the record
+  judged the package — Apple's `< 11` (iphone_os) matched Boost "1.83.0". They are now built
+  with `BuildsCpeRanges::configurationRanges()` like `NvdSource`'s, each tagged
+  `vendor:product`; CVE 5 rows (CNA, ADP) and legacy v4 rows are tagged with the product
+  they name. `VulnSearch` already judges a package by its own product's ranges
+  (`VersionRange::relevantTo()`), so a record that names only other products is now
+  "can't tell" — kept by the default filter — instead of borrowing a Siemens CADRA
+  `< V2511`. An unbounded match (`debian_linux:*`) no longer blanks the whole record; it
+  speaks for its own product only.
+- **Duplicate copies of one CVE.** Vulnerability-Lookup returns a CVE once per feed
+  (`cvelistv5`, `nvd`, `fkie_nvd`) and the first copy won outright. The ranges now come from
+  the copy that speaks most directly about the queried product, and what the first copy
+  lacks — each CVSS version's score and vector, summary, details, CWEs — is filled in from
+  the others (a CVE.org copy often has no CVSS: CVE-2016-9840 was severity Unknown).
+- **NVD-shaped records** read top-level `metrics` (Primary preferred) and `descriptions`;
+  they came out with severity Unknown and no summary.
+- **`VersionRange::sameProduct()`** also pairs names that differ only by separators — the
+  CPE `tiny_file_manager` and the package `tinyfilemanager`.
+
+Measured against 486 packages of a live inventory (401 records from Vulnerability-Lookup):
+33 records go from "can't tell" to a decision, 3 false positives are cleared
+(lodash CVE-2020-8203, postcss CVE-2021-23368, phpspreadsheet CVE-2020-7776), none loses a
+decision, and 125 records get a severity instead of Unknown.
+
+**Range shape:** this source's `affectedRanges` entries may now carry a `product` key, like
+`NvdSource`'s. Consumers that filter ranges by product should match it the way
+`VersionRange::relevantTo()` does.
+
 ## 1.23.0
 
 ### Added

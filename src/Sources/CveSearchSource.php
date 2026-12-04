@@ -8,8 +8,10 @@ use Gumslone\Vulns\Contracts\CpeLookup;
 use Gumslone\Vulns\Data\PackageData;
 use Gumslone\Vulns\Data\VulnerabilityData;
 use Gumslone\Vulns\Severity as SeverityLevel;
+use Gumslone\Vulns\Support\BuildsCpeRanges;
 use Gumslone\Vulns\Support\CpeResolver;
 use Gumslone\Vulns\Support\ResolvesLookupCpe;
+use Gumslone\Vulns\Support\VersionRange;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Pool;
@@ -31,6 +33,7 @@ use Psr\SimpleCache\CacheInterface;
  */
 class CveSearchSource extends AbstractSource
 {
+    use BuildsCpeRanges;
     use ResolvesLookupCpe;
 
     public const DEFAULT_BASE_URL = 'https://cve.circl.lu/api';
@@ -89,6 +92,7 @@ class CveSearchSource extends AbstractSource
         // resolve to the same pair share one request.
         $keysByPath = [];
         $productByPath = [];
+        $vendorByPath = [];
         foreach ($packages as $key => $package) {
             $cpe = $this->resolveLookupCpe($package);
             if (! $cpe) {
@@ -101,6 +105,7 @@ class CveSearchSource extends AbstractSource
             $path = $this->searchPath(rawurlencode((string) $parts['vendor']), rawurlencode((string) $parts['product']));
             $keysByPath[$path][] = $key;
             $productByPath[$path] = $parts['product'];
+            $vendorByPath[$path] = $parts['vendor'];
         }
 
         $perPage = max(1, (int) $this->config('page_size', 100));
@@ -196,12 +201,38 @@ class CveSearchSource extends AbstractSource
         }
 
         foreach ($itemsByPath as $path => $items) {
-            // The same CVE arrives once per upstream feed; keep the first.
+            // The same CVE arrives once per upstream feed (cvelistv5, nvd,
+            // fkie_nvd, …), in no guaranteed order. The first copy's metadata
+            // is kept, with what it lacks (scores, text, CWEs) filled in from
+            // the later copies — a CVE.org copy often carries no CVSS while
+            // the fkie_nvd copy has NVD's. Its ranges are not necessarily the
+            // best either: a CVE.org copy may name only another product while
+            // the fkie_nvd copy carries the queried product's own NVD range.
+            // Take the ranges of the copy that speaks most directly about the
+            // queried product.
             $vulns = [];
+            $rangesFrom = [];
             foreach ($items as $item) {
                 $vuln = $this->parseCve($item, $productByPath[$path] ?? null);
-                if ($vuln !== null) {
-                    $vulns[$vuln->vulnId] ??= $vuln;
+                if ($vuln === null) {
+                    continue;
+                }
+                $id = $vuln->vulnId;
+                if (! isset($vulns[$id])) {
+                    $vulns[$id] = $vuln;
+                    $rangesFrom[$id] = $vuln;
+
+                    continue;
+                }
+                $vulns[$id] = self::withGapsFilled($vulns[$id], $vuln);
+                if (self::rangeEvidence($vuln, $productByPath[$path] ?? null, $vendorByPath[$path] ?? null)
+                    > self::rangeEvidence($rangesFrom[$id], $productByPath[$path] ?? null, $vendorByPath[$path] ?? null)) {
+                    $rangesFrom[$id] = $vuln;
+                }
+            }
+            foreach ($vulns as $id => $vuln) {
+                if ($rangesFrom[$id]->affectedRanges !== $vuln->affectedRanges) {
+                    $vulns[$id] = VulnerabilityData::fromArray(['affected_ranges' => $rangesFrom[$id]->affectedRanges] + $vuln->toArray());
                 }
             }
             foreach ($keysByPath[$path] as $key) {
@@ -307,10 +338,12 @@ class CveSearchSource extends AbstractSource
             return null;
         }
 
-        // Both legacy (flat) and CVE 5.x (nested container) response shapes exist
+        // Both legacy (flat) and CVE 5.x (nested container) response shapes exist,
+        // plus NVD-API-shaped records (fkie_nvd feed) with top-level descriptions.
         $cna = $item['containers']['cna'] ?? [];
         $summary = $item['summary']
             ?? collect($cna['descriptions'] ?? [])->firstWhere('lang', 'en')['value']
+            ?? (is_array($item['descriptions'] ?? null) ? collect($item['descriptions'])->firstWhere('lang', 'en')['value'] ?? null : null)
             ?? null;
 
         // Flat records spell their keys differently across cve-search
@@ -345,6 +378,19 @@ class CveSearchSource extends AbstractSource
                     $cvssV4Score = (float) $metric['cvssV4_0']['baseScore'];
                     $cvssV4Vector = $metric['cvssV4_0']['vectorString'] ?? null;
                 }
+            }
+        }
+
+        // NVD-API shape (fkie_nvd copies): top-level `metrics.cvssMetricV31` etc.
+        if (is_array($item['metrics'] ?? null) && ! array_is_list($item['metrics'])) {
+            if ($cvssV3Score === null) {
+                [$cvssV3Score, $cvssV3Vector] = $this->cvssMetric($item['metrics'], ['cvssMetricV31', 'cvssMetricV30']);
+            }
+            if ($cvssV4Score === null) {
+                [$cvssV4Score, $cvssV4Vector] = $this->cvssMetric($item['metrics'], ['cvssMetricV40']);
+            }
+            if ($cvssV2Score === null) {
+                [$cvssV2Score, $cvssV2Vector] = $this->cvssMetric($item['metrics'], ['cvssMetricV2']);
             }
         }
 
@@ -412,7 +458,14 @@ class CveSearchSource extends AbstractSource
      * row (`vendor: n/a, product: n/a, version: n/a`) is no statement at all,
      * so it neither blocks the other blocks nor counts as a bound.
      *
-     * @return array<int, array{range: string, source: string}>
+     * Every range carries the `product` it belongs to when the record says
+     * so ("vendor:product"), the same tagging BuildsCpeRanges gives NvdSource.
+     * VulnSearch then judges a package by VersionRange::relevantTo(): only
+     * its own product's ranges count, and a record whose ranges all name
+     * other products is "can't tell" — never a confident answer borrowed from
+     * an unrelated product (an Apple "< 11" deciding about Boost 1.83.0).
+     *
+     * @return array<int, array{range: string, source: string, product?: string}>
      */
     private function extractRanges(array $item, ?string $product): array
     {
@@ -438,38 +491,147 @@ class CveSearchSource extends AbstractSource
                     return [];
                 }
 
+                $label = self::entryProduct($entry, $product);
                 foreach ($versions as $v) {
                     $range = $this->rangeFromVersionEntry($v);
                     if ($range === null) {
                         return [];
                     }
-                    $ranges[] = ['range' => $range, 'source' => $this->name()];
+                    $ranges[] = $this->tagged($range, $label);
                 }
             }
         }
 
-        foreach ($this->legacyRanges($cna['x_legacyV4Record'] ?? [], $product) as $range) {
-            if ($range === null) {
+        foreach ($this->legacyRanges($cna['x_legacyV4Record'] ?? [], $product) as $row) {
+            if ($row === null) {
                 return [];
             }
-            $ranges[] = ['range' => $range, 'source' => $this->name()];
+            $ranges[] = $this->tagged($row[0], $row[1]);
         }
 
-        foreach ($this->cpeMatchRanges($item) as $range) {
-            if ($range === null) {
-                return [];
-            }
-            $ranges[] = ['range' => $range, 'source' => $this->name()];
+        // Tagged per cpeMatch; an unbounded match becomes "*" for ITS product
+        // only, so it no longer blanks the whole record.
+        foreach ($this->configurationRanges((array) ($item['configurations'] ?? [])) as $range) {
+            $ranges[] = $range;
         }
 
         return $ranges;
     }
 
+    /** @return array{range: string, source: string, product?: string} */
+    private function tagged(string $range, ?string $product): array
+    {
+        return ['range' => $range, 'source' => $this->name()] + ($product !== null ? ['product' => $product] : []);
+    }
+
+    /**
+     * "vendor:product" (lower-case) an affected entry speaks about, or null
+     * when it names none. A `cpes` entry naming the queried product wins —
+     * that is what forProduct() matched it by.
+     */
+    private static function entryProduct(array $entry, ?string $product): ?string
+    {
+        $na = fn (mixed $value): bool => in_array(strtolower(trim((string) $value)), ['', 'n/a', '-', 'unspecified', '*'], true);
+
+        if ($product !== null) {
+            foreach ((array) ($entry['cpes'] ?? []) as $cpe) {
+                $parts = is_string($cpe) ? explode(':', $cpe) : [];
+                if (strcasecmp((string) ($parts[4] ?? ''), $product) === 0) {
+                    return strtolower($parts[3].':'.$parts[4]);
+                }
+            }
+        }
+
+        $name = $entry['product'] ?? $entry['packageName'] ?? null;
+        if ($na($name)) {
+            return null;
+        }
+        $vendor = $entry['vendor'] ?? null;
+
+        return strtolower(($na($vendor) ? '' : trim((string) $vendor).':').trim((string) $name));
+    }
+
+    /**
+     * The kept copy of a CVE, with what it does not say taken from another
+     * copy of the same CVE: each CVSS version's score and vector (as a pair,
+     * never mixed across copies), summary, details and CWEs. Severity is
+     * re-derived from the filled score when the kept copy had none.
+     */
+    private static function withGapsFilled(VulnerabilityData $kept, VulnerabilityData $other): VulnerabilityData
+    {
+        $data = $kept->toArray();
+        $more = $other->toArray();
+        $filled = false;
+        foreach (['cvss_v4', 'cvss_v3', 'cvss_v2'] as $cvss) {
+            if ($data["{$cvss}_score"] === null && $data["{$cvss}_vector"] === null && $more["{$cvss}_score"] !== null) {
+                $data["{$cvss}_score"] = $more["{$cvss}_score"];
+                $data["{$cvss}_vector"] = $more["{$cvss}_vector"];
+                $filled = true;
+            }
+        }
+        foreach (['summary', 'details'] as $text) {
+            if (trim((string) $data[$text]) === '' && trim((string) $more[$text]) !== '') {
+                $data[$text] = $more[$text];
+                $filled = true;
+            }
+        }
+        if ($data['cwes'] === [] && $more['cwes'] !== []) {
+            $data['cwes'] = $more['cwes'];
+            $filled = true;
+        }
+        if (! $filled) {
+            return $kept;
+        }
+
+        // Inferred values are re-derived on construction from what is
+        // reported now; a severity read from no score at all is one of them.
+        if ($kept->severity === SeverityLevel::Unknown) {
+            $data['inferred_fields'][] = 'severity';
+        }
+
+        return VulnerabilityData::fromArray($data);
+    }
+
+    /**
+     * How directly a parsed copy's ranges speak about the queried product,
+     * to pick the best copy when several feeds deliver the same CVE:
+     * 3 = a range tagged with exactly vendor:product, 2 = tagged with a
+     * matching product name, 1 = only untagged ranges, 0 = nothing usable.
+     */
+    private static function rangeEvidence(VulnerabilityData $vuln, ?string $product, ?string $vendor): int
+    {
+        if ($product === null) {
+            return $vuln->affectedRanges === [] ? 0 : 1;
+        }
+
+        $own = VersionRange::relevantTo($vuln->affectedRanges, $product);
+        if ($own === []) {
+            return 0;
+        }
+
+        $exact = strtolower(($vendor ?? '').':'.$product);
+        $best = 1;
+        foreach ($own as $range) {
+            $tag = is_array($range) ? ($range['product'] ?? null) : null;
+            if (! is_string($tag)) {
+                continue;
+            }
+            if ($vendor !== null && $tag === $exact) {
+                return 3;
+            }
+            $best = 2;
+        }
+
+        return $best;
+    }
+
     /**
      * A CVE can list several products; keep only the queried one when the
      * names line up (ADP rows also carry `cpes`, whose product segment is
-     * exactly what we searched by). If none match, keep all — ORing a
-     * sibling product's ranges can only over-flag, never clear a real hit.
+     * exactly what we searched by). If none match, keep all: their ranges
+     * are tagged with THEIR product (entryProduct), so VersionRange::
+     * relevantTo() reads "only other products named" as can't-tell (null)
+     * rather than letting, say, a Siemens "< V2511" decide about Boost.
      *
      * @param  array<int, array<string, mixed>>  $entries
      * @return array<int, array<string, mixed>>
@@ -580,16 +742,17 @@ class CveSearchSource extends AbstractSource
      * (`affects.vendor.vendor_data[].product.product_data[].version.version_data[]`):
      * `version_affected` is an operator ("<", "<=", "=", ">=", "!<" …) and
      * `version_value` the version — or freetext like "5.5.x before 5.5.21".
-     * Yields null for an affirmative row without a readable bound.
+     * Yields [range, "vendor:product"|null] pairs, or null for an affirmative
+     * row without a readable bound.
      *
-     * @return iterable<int, ?string>
+     * @return iterable<int, array{0: string, 1: ?string}|null>
      */
     private function legacyRanges(array $legacy, ?string $product): iterable
     {
         $products = [];
         foreach ($legacy['affects']['vendor']['vendor_data'] ?? [] as $vendor) {
             foreach ($vendor['product']['product_data'] ?? [] as $row) {
-                $products[] = $row;
+                $products[] = ['vendor' => $vendor['vendor_name'] ?? null, 'product' => $row['product_name'] ?? null] + $row;
             }
         }
         if ($product !== null) {
@@ -598,6 +761,7 @@ class CveSearchSource extends AbstractSource
         }
 
         foreach ($products as $row) {
+            $label = self::entryProduct($row, $product);
             foreach ($row['version']['version_data'] ?? [] as $v) {
                 if (! is_array($v)) {
                     continue;
@@ -611,58 +775,18 @@ class CveSearchSource extends AbstractSource
                     continue; // "!<" = NOT affected below — says nothing about what IS
                 }
                 if (in_array($op, ['<', '<=', '>', '>='], true) && preg_match('/^v?\d[\w.+\-]*$/', $value)) {
-                    yield "{$op} {$value}";
+                    yield ["{$op} {$value}", $label];
 
                     continue;
                 }
                 if (preg_match('/^v?(\d+(?:\.\d+)*)\.[x*]\s+(before|prior to|through)\s+(\S+)$/i', $value, $m)) {
-                    yield ">= {$m[1]}, ".(strtolower($m[2]) === 'through' ? '<= ' : '< ').$m[3];
+                    yield [">= {$m[1]}, ".(strtolower($m[2]) === 'through' ? '<= ' : '< ').$m[3], $label];
 
                     continue;
                 }
 
-                yield $this->rangeFromVersionEntry(['version' => $value]);
-            }
-        }
-    }
-
-    /**
-     * NVD-API-shape `configurations` (self-hosted / fkie records): vulnerable
-     * cpeMatch entries → constraint strings. Yields null for a match without
-     * expressible bounds so the caller can bail to undeterminable.
-     *
-     * @return iterable<int, ?string>
-     */
-    private function cpeMatchRanges(array $item): iterable
-    {
-        foreach ($item['configurations'] ?? [] as $config) {
-            foreach ($config['nodes'] ?? [] as $node) {
-                foreach ($node['cpeMatch'] ?? [] as $match) {
-                    if (($match['vulnerable'] ?? true) === false) {
-                        continue;
-                    }
-
-                    $clauses = [];
-                    foreach ([
-                        'versionStartIncluding' => '>=', 'versionStartExcluding' => '>',
-                        'versionEndIncluding' => '<=', 'versionEndExcluding' => '<',
-                    ] as $key => $op) {
-                        if (isset($match[$key])) {
-                            $clauses[] = "{$op} {$match[$key]}";
-                        }
-                    }
-
-                    if ($clauses !== []) {
-                        yield implode(', ', $clauses);
-
-                        continue;
-                    }
-
-                    // No range fields — the CPE itself may pin an exact version
-                    // (cpe:2.3:part:vendor:product:VERSION:…)
-                    $cpeVersion = explode(':', (string) ($match['criteria'] ?? ''))[5] ?? '';
-                    yield in_array($cpeVersion, ['', '*', '-'], true) ? null : "= {$cpeVersion}";
-                }
+                $range = $this->rangeFromVersionEntry(['version' => $value]);
+                yield $range === null ? null : [$range, $label];
             }
         }
     }
