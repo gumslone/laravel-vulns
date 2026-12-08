@@ -156,6 +156,10 @@ class GitHubAdvisorySource extends AbstractSource
         // answers one node per (advisory, vulnerable range), possibly across
         // pages — grouped, so one advisory is ONE record carrying every range.
         $nodesByKey = [];
+        // key => true: "there is a next page" without a cursor that leads to
+        // one (none, or the one just fetched) — following it would fetch the
+        // same page forever, so the lookup stops there, incomplete.
+        $stalled = [];
 
         // Each round fetches one page per pending package concurrently;
         // packages with further pages carry their cursor into the next round.
@@ -180,7 +184,7 @@ class GitHubAdvisorySource extends AbstractSource
 
             $pool = new Pool($this->http, $requests(), [
                 'concurrency' => (int) $this->config('max_concurrency', 8),
-                'fulfilled' => function ($response, $key) use (&$nodesByKey, &$next, &$graphqlErrors, $packages) {
+                'fulfilled' => function ($response, $key) use (&$nodesByKey, &$next, &$graphqlErrors, &$stalled, $pending, $packages) {
                     $data = json_decode($response->getBody()->getContents(), true);
 
                     // A GraphQL error (RATE_LIMITED, …) or an unreadable body
@@ -208,7 +212,13 @@ class GitHubAdvisorySource extends AbstractSource
                     }
 
                     if ($result['pageInfo']['hasNextPage'] ?? false) {
-                        $next[$key] = $result['pageInfo']['endCursor'];
+                        $cursor = $result['pageInfo']['endCursor'] ?? null;
+                        if (! is_string($cursor) || $cursor === '' || $cursor === $pending[$key]) {
+                            $stalled[$key] = true;
+
+                            return;
+                        }
+                        $next[$key] = $cursor;
                     }
                 },
                 'rejected' => function ($reason, $key) use ($packages, &$failed, &$firstReason) {
@@ -232,6 +242,14 @@ class GitHubAdvisorySource extends AbstractSource
             throw new \RuntimeException(sprintf(
                 'GitHub Advisory: %d of %d requests failed: %s', $failed, $requested, $firstReason,
             ));
+        }
+
+        if ($stalled !== []) {
+            $this->warn(
+                sprintf('GraphQL pagination for %d package(s) reported a next page without a new cursor — their results are incomplete', count($stalled)),
+                ['packages' => array_map(fn ($key) => $packages[$key]->name, array_keys($stalled))],
+                array_keys($stalled),
+            );
         }
 
         foreach ($nodesByKey as $key => $advisories) {
@@ -350,9 +368,11 @@ class GitHubAdvisorySource extends AbstractSource
         $advisories = [];
         // Hard safety cap on Link-header pagination; log when it truncates.
         $maxPages = (int) $this->config('max_pages', 10);
+        $seen = [];
 
         try {
             for ($page = 0; $path !== null && $page < $maxPages; $page++) {
+                $seen[$path] = true;
                 $response = $this->http->get($path);
                 $advisories = array_merge($advisories, $this->decode($response, "GitHub repository advisories for {$package->name}"));
 
@@ -360,6 +380,13 @@ class GitHubAdvisorySource extends AbstractSource
                 $path = preg_match('/<([^>]+)>;\s*rel="next"/', $response->getHeaderLine('Link'), $m)
                     ? $m[1]
                     : null;
+                if ($path !== null && isset($seen[$path])) {
+                    // A "next" link back to a page already fetched: following
+                    // it re-reads the same pages; the rest is unreachable.
+                    $this->warn("repository advisories for {$package->name}: pagination looped back to an already fetched page — results are incomplete", [], $key === null ? [] : [$key]);
+
+                    $path = null;
+                }
             }
         } catch (GuzzleException $e) {
             // 404: no such repository (or it is private) — a real "nothing".

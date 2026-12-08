@@ -35,19 +35,24 @@ final class VulnChange
 
         // Compare like with like: v4-to-v4 when both snapshots carry v4,
         // else v3-to-v3 — never a v4 score against a v3 one, the scales are
-        // calibrated differently.
-        if ($previous->cvssV4Score !== null && $current->cvssV4Score !== null) {
-            [$oldScore, $newScore, $detailKey] = [$previous->cvssV4Score, $current->cvssV4Score, 'cvss_v4_score'];
-        } else {
-            [$oldScore, $newScore, $detailKey] = [$previous->cvssV3Score, $current->cvssV3Score, 'cvss_v3_score'];
-        }
-        // A source dropping its score (value → null) is data loss upstream,
-        // not a rescore — only value-to-value and first-time scores classify.
-        if ($newScore !== null && $newScore !== $oldScore) {
-            $changes[] = $oldScore === null || $newScore > $oldScore
-                ? ChangeType::ScoreIncreased
-                : ChangeType::ScoreDecreased;
-            $details[$detailKey] = [$oldScore, $newScore];
+        // calibrated differently. The primary version also classifies a
+        // first-time score (null → value).
+        $primary = $previous->cvssV4Score !== null && $current->cvssV4Score !== null ? 4 : 3;
+        foreach (array_unique([$primary, 4, 3, 2]) as $version) {
+            $oldScore = $previous->{"cvssV{$version}Score"};
+            $newScore = $current->{"cvssV{$version}Score"};
+            // A source dropping its score (value → null) is data loss
+            // upstream, not a rescore. Beyond the primary version only
+            // value-to-value moves count: a v3 9.8 → 5.3 downgrade must not
+            // hide behind an unchanged v4 score.
+            if ($newScore === null || $newScore === $oldScore || ($oldScore === null && $version !== $primary)) {
+                continue;
+            }
+            $type = $oldScore === null || $newScore > $oldScore ? ChangeType::ScoreIncreased : ChangeType::ScoreDecreased;
+            if (! in_array($type, $changes, true)) {
+                $changes[] = $type;
+            }
+            $details["cvss_v{$version}_score"] = [$oldScore, $newScore];
         }
 
         if ($current->severity !== Severity::Unknown && $current->severity !== $previous->severity) {
@@ -58,7 +63,9 @@ final class VulnChange
             $details['severity'] = [$previous->severity->value, $current->severity->value];
         }
 
-        if ($current->affectedRanges !== [] && $current->affectedRanges !== $previous->affectedRanges) {
+        // Order-insensitive: a feed re-emitting the same ranges in another
+        // order (or with keys reordered) has not changed what is affected.
+        if ($current->affectedRanges !== [] && self::rangesChanged($previous->affectedRanges, $current->affectedRanges)) {
             $changes[] = ChangeType::RangesChanged;
         }
 
@@ -85,6 +92,13 @@ final class VulnChange
 
         if ($current->isWithdrawn && ! $previous->isWithdrawn) {
             $changes[] = ChangeType::Withdrawn;
+        } elseif ($previous->isWithdrawn && ! $current->isWithdrawn) {
+            // Reinstated: a triage closed on "withdrawn" must reopen.
+            $changes[] = ChangeType::Reinstated;
+        }
+
+        if ($current->isDisputed !== $previous->isDisputed) {
+            $changes[] = $current->isDisputed ? ChangeType::DisputeRaised : ChangeType::DisputeLifted;
         }
 
         if ($current->epssScore !== null && $previous->epssScore !== null
@@ -164,7 +178,15 @@ final class VulnChange
         return implode(', ', array_map(function (ChangeType $change): string {
             $label = str_replace('_', ' ', $change->value);
 
-            $score = $this->details['cvss_v4_score'] ?? $this->details['cvss_v3_score'] ?? null;
+            // The version whose move matches this direction (v4, then v3, v2).
+            $score = null;
+            foreach (['cvss_v4_score', 'cvss_v3_score', 'cvss_v2_score'] as $key) {
+                [$from, $to] = $this->details[$key] ?? [null, null];
+                if ($to !== null && ($change === ChangeType::ScoreIncreased) === ($from === null || $to > $from)) {
+                    $score = [$from, $to];
+                    break;
+                }
+            }
 
             return match ($change) {
                 ChangeType::ScoreIncreased, ChangeType::ScoreDecreased => sprintf(
@@ -182,6 +204,38 @@ final class VulnChange
     private static function textChanged(?string $old, ?string $new): bool
     {
         return $new !== null && trim($new) !== trim($old ?? '');
+    }
+
+    /**
+     * Order-insensitive comparison of range lists: each entry normalised
+     * (object keys sorted, recursively), then the lists compared as sets.
+     *
+     * @param  array<int, mixed>  $old
+     * @param  array<int, mixed>  $new
+     */
+    private static function rangesChanged(array $old, array $new): bool
+    {
+        $normalize = function (array $ranges): array {
+            $out = array_map(fn ($r) => is_array($r) ? (string) json_encode(self::sortedKeys($r)) : 's:'.(is_scalar($r) ? (string) $r : ''), $ranges);
+            sort($out);
+
+            return array_values(array_unique($out));
+        };
+
+        return $normalize($old) !== $normalize($new);
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $value
+     * @return array<array-key, mixed>
+     */
+    private static function sortedKeys(array $value): array
+    {
+        if (! array_is_list($value)) {
+            ksort($value);
+        }
+
+        return array_map(fn ($v) => is_array($v) ? self::sortedKeys($v) : $v, $value);
     }
 
     /** Order-insensitive comparison for list fields sources emit unordered. */

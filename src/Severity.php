@@ -16,11 +16,22 @@ enum Severity: string
     case Low = 'low';
     case Unknown = 'unknown';
 
-    public static function fromCvssScore(?float $score): self
+    /**
+     * The qualitative rating for a CVSS score. v3.x / v4.0 bands (the
+     * default): 9.0–10.0 Critical, 7.0–8.9 High, 4.0–6.9 Medium, 0.1–3.9
+     * Low. CVSS v2 has no Critical band — pass $cvssVersion 2 for a v2 score
+     * and 7.0–10.0 is High (NVD's v2 scale: 0–3.9 Low, 4.0–6.9 Medium,
+     * 7.0–10.0 High).
+     *
+     * A score of 0.0 is "None" in v3/v4; this enum has no None case (adding
+     * one would break consumers' exhaustive matches), so it maps to Unknown,
+     * as does a null score.
+     */
+    public static function fromCvssScore(?float $score, ?int $cvssVersion = null): self
     {
         return match (true) {
             $score === null => self::Unknown,
-            $score >= 9.0 => self::Critical,
+            $score >= 9.0 && $cvssVersion !== 2 => self::Critical,
             $score >= 7.0 => self::High,
             $score >= 4.0 => self::Medium,
             $score > 0.0 => self::Low,

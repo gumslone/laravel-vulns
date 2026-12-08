@@ -340,7 +340,7 @@ class OsvSource extends AbstractSource
         // must still yield a severity.
         $bestScore = $cvssV4['score'] ?? $cvssV3['score'] ?? $cvssV2['score'];
         $severity = $bestScore !== null
-            ? SeverityLevel::fromCvssScore((float) $bestScore)
+            ? SeverityLevel::fromCvssScore((float) $bestScore, $cvssV4['score'] === null && $cvssV3['score'] === null ? 2 : null)
             : SeverityLevel::Unknown;
 
         // OSV CVSS vectors carry no numeric score; GHSA records expose a

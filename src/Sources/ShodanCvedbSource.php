@@ -253,7 +253,7 @@ class ShodanCvedbSource extends AbstractSource
             source: 'shodan_cvedb',
             summary: $summary !== null ? mb_substr($summary, 0, 255) : null,
             details: $summary,
-            severity: $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore) : SeverityLevel::Unknown,
+            severity: $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore, $v4Score === null && $v3Score === null ? 2 : null) : SeverityLevel::Unknown,
             cvssV3Score: $v3Score,
             cvssV3Vector: $item['cvss_v3_vector'] ?? null,
             cvssV2Score: $v2Score,

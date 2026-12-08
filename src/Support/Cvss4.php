@@ -26,6 +26,8 @@ final class Cvss4
         'VI' => ['H' => 0.0, 'L' => 0.1, 'N' => 0.2],
         'VA' => ['H' => 0.0, 'L' => 0.1, 'N' => 0.2],
         'SC' => ['H' => 0.1, 'L' => 0.2, 'N' => 0.3],
+        // S (Safety) is reachable only through MSI / MSA — m() returns the
+        // modified value — since the base SI / SA take H / L / N alone.
         'SI' => ['S' => 0.0, 'H' => 0.1, 'L' => 0.2, 'N' => 0.3],
         'SA' => ['S' => 0.0, 'H' => 0.1, 'L' => 0.2, 'N' => 0.3],
         'CR' => ['H' => 0.0, 'M' => 0.1, 'L' => 0.2],
@@ -181,7 +183,9 @@ final class Cvss4
      * Environmental/threat recalculation for CVSS v4.0 — the MacroVector
      * algorithm scores modified metrics natively, so an assessor can lower
      * the attack vector for an air-gapped deployment or raise requirements
-     * for sensitive data, exactly as with v3.
+     * for sensitive data, exactly as with v3. Threat and environmental
+     * metrics the vector already carries apply; $modifiers override them,
+     * and the returned vector carries both.
      *
      * @param  array<string, string>  $modifiers  e.g. ['MAV' => 'L', 'CR' => 'H', 'E' => 'P']; 'X' entries are ignored
      * @return array{score: float, vector: string}|null null when the base vector doesn't parse OR a modifier value is invalid
@@ -213,22 +217,17 @@ final class Cvss4
             return null;
         }
 
-        // The extended vector: the base string with any overridden metric
-        // removed (a base vector may already carry E/CR/…), then the applied
-        // modifiers appended in the specification's metric order — never a
-        // duplicated metric.
-        $base = rtrim(trim($vector), '/');
-        foreach (array_keys($applied) as $key) {
-            $base = (string) preg_replace('#/'.$key.':[^/]+#', '', $base);
-        }
-        $suffix = '';
-        foreach (array_keys(self::MODIFIER_VALUES) as $key) {
-            if (isset($applied[$key])) {
-                $suffix .= "/{$key}:{$applied[$key]}";
-            }
+        // The extended vector is rebuilt from the parsed metrics, not patched
+        // as a string: an overridden metric the vector already carries (in
+        // any casing — "e:A") is replaced rather than duplicated, and the
+        // result is the canonical, re-parseable form (prefix, metric groups
+        // in specification order, no parentheses).
+        $rebuilt = CvssVector::parse($vector)?->with($applied);
+        if ($rebuilt === null) {
+            return null;
         }
 
-        return ['score' => $score, 'vector' => $base.$suffix];
+        return ['score' => $score, 'vector' => $rebuilt->toString()];
     }
 
     /** @param array<string, string> $m parsed + defaulted metric map */
@@ -334,7 +333,9 @@ final class Cvss4
 
     /**
      * Metric map from a CVSS:4.0 vector, all optional metrics defaulted to
-     * 'X'. Null when the prefix is wrong or a mandatory base metric missing.
+     * 'X'. Null when the prefix is wrong, a mandatory base metric missing or
+     * a value illegal — including a base SI:S / SA:S, which the
+     * specification allows only as MSI / MSA.
      *
      * @return array<string, string>|null
      */

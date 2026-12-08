@@ -8,6 +8,7 @@ use Gumslone\Vulns\Contracts\CpeLookup;
 use Gumslone\Vulns\Data\PackageData;
 use Gumslone\Vulns\Data\VulnerabilityData;
 use Gumslone\Vulns\Severity as SeverityLevel;
+use Gumslone\Vulns\Support\CpeResolver;
 use Gumslone\Vulns\Support\ProductMatch;
 use Gumslone\Vulns\Support\VersionRange;
 use GuzzleHttp\Client;
@@ -408,7 +409,7 @@ class EuvdSource extends AbstractSource
     private function vendorHints(PackageData $package): array
     {
         $cpe = $package->cpe23 ?? $this->cpeLookup?->bestCpe23($package->purl, $package->version);
-        $parts = is_string($cpe) ? explode(':', $cpe) : [];
+        $parts = is_string($cpe) ? CpeResolver::split23($cpe) : [];
         $vendor = ($parts[0] ?? '') === 'cpe' && ($parts[1] ?? '') === '2.3' ? trim((string) ($parts[3] ?? '')) : '';
 
         return $vendor !== '' && $vendor !== '*' && $vendor !== '-' ? [$vendor] : [];
@@ -422,6 +423,7 @@ class EuvdSource extends AbstractSource
 
     public function fetchById(string $vulnId): ?VulnerabilityData
     {
+        $vulnId = strtoupper(trim($vulnId));
         if (! $this->knowsId($vulnId)) {
             return null;
         }

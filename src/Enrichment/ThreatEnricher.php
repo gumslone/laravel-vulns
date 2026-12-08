@@ -64,12 +64,15 @@ class ThreatEnricher
             return $resultsByPackage;
         }
 
+        // Every CVE a record carries, not only its canonical (first) one: a
+        // GO-/PYSEC-/RUSTSEC- id or a GHSA often aliases several CVEs, and a
+        // KEV listing of the second must not be missed. Collected up front
+        // so EPSS stays one batch for the whole set.
         $cveIds = [];
         foreach ($resultsByPackage as $vulns) {
             foreach ($vulns as $vuln) {
-                $canonical = $vuln->canonicalId();
-                if (VulnerabilityData::isCveId($canonical)) {
-                    $cveIds[strtoupper($canonical)] = true;
+                foreach (self::cveIdsOf($vuln) as $cve) {
+                    $cveIds[$cve] = true;
                 }
             }
         }
@@ -82,9 +85,24 @@ class ThreatEnricher
 
         return array_map(
             fn (array $vulns) => array_map(function (VulnerabilityData $vuln) use ($epss, $kev): VulnerabilityData {
-                $cve = strtoupper($vuln->canonicalId());
-                $scores = $epss[$cve] ?? null;
-                $kevEntry = $kev[$cve] ?? null;
+                $scores = null;
+                $kevEntry = null;
+                foreach (self::cveIdsOf($vuln) as $cve) {
+                    // EPSS: the most exploitable of the record's CVEs speaks
+                    // for it, with its own percentile.
+                    if (isset($epss[$cve]) && ($scores === null || $epss[$cve]['epss'] > $scores['epss'])) {
+                        $scores = $epss[$cve];
+                    }
+                    // KEV: listed when ANY of its CVEs is; the earliest
+                    // listing and due date, ransomware use if any says so.
+                    if (isset($kev[$cve])) {
+                        $kevEntry = $kevEntry === null ? $kev[$cve] : [
+                            'added' => self::earliest($kevEntry['added'] ?? null, $kev[$cve]['added'] ?? null),
+                            'due' => self::earliest($kevEntry['due'] ?? null, $kev[$cve]['due'] ?? null),
+                            'ransomware' => ($kevEntry['ransomware'] ?? false) || ($kev[$cve]['ransomware'] ?? false),
+                        ];
+                    }
+                }
                 if ($scores === null && $kevEntry === null) {
                     return $vuln;
                 }
@@ -100,6 +118,34 @@ class ThreatEnricher
             }, $vulns),
             $resultsByPackage,
         );
+    }
+
+    /**
+     * The record's CVE ids, upper-cased: the canonical one first, then every
+     * other CVE among its id and aliases.
+     *
+     * @return string[]
+     */
+    private static function cveIdsOf(VulnerabilityData $vuln): array
+    {
+        $ids = [];
+        foreach ([$vuln->canonicalId(), $vuln->vulnId, ...$vuln->aliases] as $id) {
+            if (VulnerabilityData::isCveId($id)) {
+                $ids[strtoupper($id)] = true;
+            }
+        }
+
+        return array_keys($ids);
+    }
+
+    /** The earlier of two (validated) date strings; null only when both are. */
+    private static function earliest(?string $a, ?string $b): ?string
+    {
+        if ($a === null || $b === null) {
+            return $a ?? $b;
+        }
+
+        return new \DateTimeImmutable($b) < new \DateTimeImmutable($a) ? $b : $a;
     }
 
     /**

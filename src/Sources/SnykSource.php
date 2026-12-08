@@ -67,7 +67,13 @@ class SnykSource extends AbstractSource
 
         $purls = [];
         foreach ($packages as $key => $package) {
-            $purl = $package->purl ?? $this->purlBuilder->fromPackageArray($package->toArray());
+            try {
+                $purl = $package->purl ?? $this->purlBuilder->fromPackageArray($package->toArray());
+            } catch (\InvalidArgumentException|\ValueError) {
+                // Coordinates no purl can express (an empty ecosystem, …):
+                // unsupported (supports() says so too), not a failed batch.
+                continue;
+            }
             if ($purl && $package->version && ! VersionSet::isRange($package->version)) {
                 $purls[$key] = $purl; // Snyk's purl endpoint requires an exact version
             }

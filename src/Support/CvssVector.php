@@ -60,7 +60,9 @@ final class CvssVector implements \Stringable
         '4.0' => [
             'AV' => ['N', 'A', 'L', 'P'], 'AC' => ['L', 'H'], 'AT' => ['N', 'P'], 'PR' => ['N', 'L', 'H'],
             'UI' => ['N', 'P', 'A'], 'VC' => ['H', 'L', 'N'], 'VI' => ['H', 'L', 'N'], 'VA' => ['H', 'L', 'N'],
-            'SC' => ['H', 'L', 'N'], 'SI' => ['S', 'H', 'L', 'N'], 'SA' => ['S', 'H', 'L', 'N'],
+            // Safety (S) exists only for the MODIFIED subsequent-system
+            // metrics (MSI / MSA); the base SI / SA take H / L / N alone.
+            'SC' => ['H', 'L', 'N'], 'SI' => ['H', 'L', 'N'], 'SA' => ['H', 'L', 'N'],
             'E' => ['A', 'P', 'U'],
             'CR' => ['H', 'M', 'L'], 'IR' => ['H', 'M', 'L'], 'AR' => ['H', 'M', 'L'],
             'MAV' => ['N', 'A', 'L', 'P'], 'MAC' => ['L', 'H'], 'MAT' => ['N', 'P'], 'MPR' => ['N', 'L', 'H'],
@@ -97,7 +99,8 @@ final class CvssVector implements \Stringable
      * Parse any CVSS vector string. Null when the version can't be told, a
      * base metric is missing, or a value is illegal — never a "best effort"
      * object that would score as something the source didn't say. Unknown
-     * metric keys are ignored; "not defined" entries (X / ND) are dropped.
+     * metric keys are ignored; "not defined" entries (X / ND) are dropped;
+     * an empty value ("E:") makes the vector malformed.
      */
     public static function parse(string $vector): ?self
     {
@@ -133,7 +136,9 @@ final class CvssVector implements \Stringable
             if (! isset(self::VALUES[$family][$key])) {
                 continue;
             }
-            if ($value === 'X' || $value === '') {
+            // "Not defined" is spelled X; an empty value ("E:") is malformed,
+            // exactly as CvssCalculator::parse() and Cvss4::parse() see it.
+            if ($value === 'X') {
                 continue;
             }
             if (! in_array($value, self::VALUES[$family][$key], true)) {

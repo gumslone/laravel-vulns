@@ -267,9 +267,10 @@ final class PackageData implements \JsonSerializable, Arrayable
 
     public static function fromCpe(string $cpe23): self
     {
-        $f = explode(':', $cpe23);
-        $product = $f[4] ?? '';
-        $version = ($f[5] ?? '*');
+        // Unquoted colons only: an escaped epoch ("1\:2.0") is one version.
+        $f = CpeResolver::split23($cpe23);
+        $product = stripslashes($f[4] ?? '');
+        $version = stripslashes($f[5] ?? '*');
 
         return new self(
             name: $product !== '' ? $product : $cpe23,

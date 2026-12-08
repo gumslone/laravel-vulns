@@ -46,6 +46,14 @@ class VulnSearch
     private readonly array $priority;
 
     /**
+     * The source payload checksums behind each merged record, so a merged
+     * record's rawDataChecksum covers every part however the merges nest.
+     *
+     * @var \WeakMap<VulnerabilityData, string[]>|null
+     */
+    private ?\WeakMap $checksumParts = null;
+
+    /**
      * @param  iterable<Source>  $sources
      * @param  string[]|null  $priority  trust order for merging; null = DEFAULT_PRIORITY
      * @param  bool  $preferLatest  let the most recently modified record win the merge
@@ -343,7 +351,50 @@ class VulnSearch
             && self::isUnknownFix((string) $package->version, $range)
         )));
 
-        return VulnerabilityData::fromArray(['affected_ranges' => self::unionRanges($kept, $lookup)] + $vuln->toArray());
+        // The lookup's payloads now shape the record: their checksums join
+        // its own, so a consumer skipping unchanged checksums still stores
+        // a range update that came from the lookup.
+        $parts = $this->checksumPartsOf($vuln, ...$extras);
+        $completed = VulnerabilityData::fromArray(
+            ['affected_ranges' => self::unionRanges($kept, $lookup), 'raw_data_checksum' => VulnerabilityData::combinedChecksum(...$parts)]
+            + $vuln->toArray(),
+        );
+
+        return $this->rememberChecksumParts($completed, $parts);
+    }
+
+    /**
+     * The leaf payload checksums behind the given records (a merged record
+     * stands for all of its parts), unique and sorted.
+     *
+     * @return string[]
+     */
+    private function checksumPartsOf(VulnerabilityData ...$records): array
+    {
+        $parts = [];
+        foreach ($records as $record) {
+            $own = $this->checksumParts[$record] ?? null;
+            foreach ($own ?? [$record->rawDataChecksum] as $checksum) {
+                if ($checksum !== null && $checksum !== '') {
+                    $parts[$checksum] = true;
+                }
+            }
+        }
+        $parts = array_keys($parts);
+        sort($parts);
+
+        return array_map('strval', $parts);
+    }
+
+    /** @param  string[]  $parts */
+    private function rememberChecksumParts(VulnerabilityData $record, array $parts): VulnerabilityData
+    {
+        if (count($parts) > 1) {
+            $this->checksumParts ??= new \WeakMap;
+            $this->checksumParts[$record] = $parts;
+        }
+
+        return $record;
     }
 
     /**
@@ -959,7 +1010,13 @@ class VulnSearch
             + [$base->source => $base->reported('source_url'), $other->source => $other->reported('source_url')],
         );
 
-        return new VulnerabilityData(
+        // The merged record is built from every part, so its checksum covers
+        // every part — order-independently. Keeping only the base's would let
+        // a consumer that skips unchanged checksums miss an update that came
+        // from another source (a new range, a rescore, a KEV flag).
+        $checksumParts = $this->checksumPartsOf($base, $other);
+
+        return $this->rememberChecksumParts(new VulnerabilityData(
             vulnId: $vulnId,
             source: $base->source,
             summary: $base->summary ?? $other->summary,
@@ -1002,11 +1059,11 @@ class VulnSearch
             sourcePublishedAt: $base->sourcePublishedAt ?? $other->sourcePublishedAt,
             sourceModifiedAt: $base->sourceModifiedAt ?? $other->sourceModifiedAt,
             sourceUrl: $base->reported('source_url') ?? $other->reported('source_url'),
-            rawDataChecksum: $base->rawDataChecksum,
+            rawDataChecksum: VulnerabilityData::combinedChecksum(...$checksumParts),
             // The pooled links must come FIRST: + is left-biased, and a pair-merge
             // has already stored a (shorter) source_urls in the base's extra.
             extra: ['source_urls' => $sourceUrls] + self::withdrawnBy($base, $other) + $base->extra + $other->extra,
-        );
+        ), $checksumParts);
     }
 
     /**

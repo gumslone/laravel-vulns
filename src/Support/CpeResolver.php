@@ -23,8 +23,9 @@ class CpeResolver
     {
         $vendor = $this->normaliseVendor($pkg);
         $product = $this->normaliseProduct($pkg->name);
-        // A constraint ("^1.6.0") is not a version a CPE can carry: any version.
-        $version = $pkg->version && ! VersionSet::isRange($pkg->version) ? $this->normaliseVersion($pkg->version) : '*';
+        // A constraint ("^1.6.0") is not a version a CPE can carry: any
+        // version. "0" is a version (a bare truthiness test made it "*").
+        $version = $this->hasVersion($pkg) ? self::escape23($this->normaliseVersion($pkg->version)) : '*';
 
         if (! $vendor || ! $product) {
             return null;
@@ -44,13 +45,54 @@ class CpeResolver
     {
         $vendor = $this->normaliseVendor($pkg);
         $product = $this->normaliseProduct($pkg->name);
-        $version = $pkg->version && ! VersionSet::isRange($pkg->version) ? $this->normaliseVersion($pkg->version) : '';
+        $version = $this->hasVersion($pkg) ? self::encode22($this->normaliseVersion($pkg->version)) : '';
 
         if (! $vendor || ! $product) {
             return null;
         }
 
-        return "cpe:/a:{$vendor}:{$product}".($version ? ":{$version}" : '');
+        return "cpe:/a:{$vendor}:{$product}".($version !== '' ? ":{$version}" : '');
+    }
+
+    /** @phpstan-assert-if-true !null $pkg->version */
+    private function hasVersion(PackageData $pkg): bool
+    {
+        return $pkg->version !== null
+            && trim($pkg->version) !== ''
+            && ! VersionSet::isRange($pkg->version)
+            && $this->normaliseVersion($pkg->version) !== '';
+    }
+
+    /**
+     * A value for a CPE 2.3 formatted string (NISTIR 7695 §6.2): letters,
+     * digits, "_", "." and "-" stand as they are; every other printable
+     * character is quoted with a backslash — "1:2.0" (a Debian epoch) is
+     * "1\:2.0", whose ":" would otherwise open a new field and shift every
+     * later one; "1.0+build" is "1.0\+build". A literal "*" or "?" is quoted
+     * too, so it is not read as a wildcard. Whitespace and non-ASCII, which
+     * a CPE value cannot hold at all, become "_".
+     */
+    public static function escape23(string $value): string
+    {
+        return (string) preg_replace_callback(
+            '/[^A-Za-z0-9._\-]/',
+            fn (array $m): string => preg_match('/^[\x21-\x7e]$/', $m[0]) ? '\\'.$m[0] : '_',
+            $value,
+        );
+    }
+
+    /**
+     * A value for a CPE 2.2 URI (NISTIR 7695 §6.1): letters, digits, "_",
+     * "." and "-" stand as they are, every other character is
+     * percent-encoded — "1:2.0" is "1%3a2.0".
+     */
+    private static function encode22(string $value): string
+    {
+        return (string) preg_replace_callback(
+            '/[^A-Za-z0-9._\-]/',
+            fn (array $m): string => '%'.bin2hex($m[0]),
+            $value,
+        );
     }
 
     /**
@@ -135,8 +177,9 @@ class CpeResolver
      */
     public function isValidCpe23(string $cpe): bool
     {
+        // A field is unquoted characters and backslash-quoted ones ("1\:2.0").
         return (bool) preg_match(
-            '/^cpe:2\.3:[aho\*\-](?::[a-z0-9\-\.\_\*\+]+){10}$/i',
+            '/^cpe:2\.3:[aho\*\-](?::(?:[a-z0-9\-\.\_\*\+?]|\\\\[\x21-\x7e])+){10}$/i',
             $cpe
         );
     }
@@ -149,12 +192,39 @@ class CpeResolver
     public function parse23(string $cpe): array
     {
         $keys = ['cpe', 'spec', 'part', 'vendor', 'product', 'version', 'update', 'edition', 'language', 'sw_edition', 'target_sw', 'target_hw', 'other'];
-        $parts = explode(':', $cpe);
+        $parts = self::split23($cpe);
         $result = [];
         foreach ($keys as $i => $key) {
             $result[$key] = $parts[$i] ?? '*';
         }
 
         return $result;
+    }
+
+    /**
+     * The fields of a CPE 2.3 formatted string, split at the UNQUOTED colons
+     * only — "1\:2.0" stays one version field. Values keep their quoting.
+     *
+     * @return string[]
+     */
+    public static function split23(string $cpe): array
+    {
+        $fields = [];
+        $field = '';
+        $length = strlen($cpe);
+        for ($i = 0; $i < $length; $i++) {
+            $char = $cpe[$i];
+            if ($char === '\\' && $i + 1 < $length) {
+                $field .= $char.$cpe[++$i];
+            } elseif ($char === ':') {
+                $fields[] = $field;
+                $field = '';
+            } else {
+                $field .= $char;
+            }
+        }
+        $fields[] = $field;
+
+        return $fields;
     }
 }

@@ -1,5 +1,66 @@
 # Changelog
 
+## 1.23.3
+
+The lower-priority findings of the 1.23.2 package review. Each fix has a regression test.
+
+### Changed
+- **Severity of v2-only records.** A record with only a CVSS v2 score is rated on the v2
+  scale, so 9.0–10.0 is High, not Critical. This applies to the DTO's inferred severity,
+  every source that rates from scores (NVD, VulnCheck, Shodan CVEDB, MITRE, OSV, CVE-Search)
+  and the CycloneDX `CVSSv2` rating. `Severity::fromCvssScore()` takes an optional CVSS
+  version. A score of 0.0 still maps to Unknown.
+- **Merged checksums.** A record merged from several sources (and one completed by a by-id
+  range lookup) carries `VulnerabilityData::combinedChecksum()` over every part, so an
+  update from any source is stored. This holds whatever order the parts were merged in.
+  Consumers that skip unchanged checksums re-save each merged record once.
+- **CPE escaping.** CPE 2.3 versions are escaped per the formatted-string rules (`1\:2.0`,
+  `1.0\+build`), and CPE 2.2 URI versions are percent-encoded. An epoch no longer shifts
+  the fields. Version `0` is kept instead of becoming `*`. New `CpeResolver::split23()`.
+  `parse23()` / `isValidCpe23()` understand escapes, and NVD ranges, `PackageData::fromCpe()`
+  and EUVD vendor hints split at unquoted colons only.
+- `Cvss4::environmental()` returns a canonical vector. A metric already present in any
+  casing (e.g. `e:A`) is replaced, not duplicated.
+
+### Added
+- `ChangeType::Reinstated` and `ChangeType::DisputeLifted` (major), and
+  `ChangeType::DisputeRaised` (minor).
+- `OsvExporter::export()` takes an optional `PackageData`. It emits one `affected` entry per
+  package instead of blending their timelines. Non-OSV ranges go to `database_specific`.
+- `RetryHandlerFactory`: `Retry-After` is honoured up to 60 s by default (new
+  `retryAfterMaxMs`), and its HTTP-date form is understood.
+
+### Fixed
+- **CVSS v4.0:** a base `SI:S` / `SA:S` is rejected, because Safety is valid only as
+  `MSI` / `MSA`. The score-to-vector table holds only legal vectors: scores 2.5, 2.7, 6.6
+  and 8.0, which no legal base vector produces, get the nearest one, still flagged as
+  inferred.
+- **CVSS v2.0:** temporal and environmental scores at a .x5 boundary round half up as the
+  spec and NVD do (7.0 × RC:UR = 6.7). The result is the same on every PHP version.
+- `CvssCalculator::temporalScore()` / `environmental()` apply the temporal and environmental
+  metrics already in a v3 vector, and explicit modifiers override them. For v4,
+  `temporalScore()` scores base + E only. `environmental()` accepts lowercase and
+  parenthesised v4 vectors, as `baseScore()` does.
+- `CvssVector::parse()` rejects an empty metric value (`E:`).
+- Modifiers applied with `withCvssModifiers()` to an inferred vector survive
+  `toArray()` / `fromArray()` and copies such as `withThreatSignals()`.
+- **ThreatEnricher** checks every CVE alias of a record, not only the first. KEV takes the
+  earliest dates and EPSS the highest score.
+- **VulnChange** reports withdrawn → live as `Reinstated` and reports dispute changes. It
+  ignores reordered ranges and keys, and classifies rescoring in every CVSS version
+  present.
+- **CycloneDX** `analysis.state`, `justification` and `response` are mapped to valid
+  CycloneDX values. Unknown values are dropped.
+- **NVD:** a product named only as the platform of a vulnerable product (WordPress core
+  under a plugin CVE) is not judged by the plugin's ranges.
+- **CVE-Search:** a CVE merged from several feed copies carries a checksum of all of them.
+  An unrelated product's unreadable entry no longer discards the queried product's ranges.
+- **GitHub Advisories:** pagination stops and marks the package incomplete in two cases: a
+  next page without a new cursor, or a Link header that loops.
+- **Snyk / OSS Index:** a package no purl can be built for is skipped, not failing the batch.
+- **VulnCheck, MITRE, Red Hat, EUVD:** `fetchById()` trims (and uppercases) the id.
+- **Package URLs:** RPM names keep their case (`pkg:rpm/fedora/NetworkManager`).
+
 ## 1.23.2
 
 A full review of the package found a set of false negatives (vulnerable versions cleared)

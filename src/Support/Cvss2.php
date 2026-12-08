@@ -224,10 +224,23 @@ final class Cvss2
         return self::E[$m['E'] ?? 'ND'] * self::RL[$m['RL'] ?? 'ND'] * self::RC[$m['RC'] ?? 'ND'];
     }
 
-    /** One decimal, half up — and never the IEEE "-0.0" a zero product yields. */
+    /**
+     * One decimal, half up on the DECIMAL value the equation means — and
+     * never the IEEE "-0.0" a zero product yields.
+     *
+     * A product like 7.0 × 0.95 is 6.65 on paper but 6.6499999999999995 in
+     * binary floating point; round($x, 1) turns that into 6.6 on PHP ≥ 8.4
+     * (which dropped round()'s pre-rounding) and 6.7 before it. The spec and
+     * NVD's calculator (Math.round(x × 10) / 10) say 6.7. Float noise here
+     * stays below 1e-13 while a temporal product is an exact multiple of
+     * 1e-7 (a 1-decimal score × three 2-decimal factors), so a 1e-9 nudge
+     * lands on the decimal result on every PHP version without crossing a
+     * real boundary — checked against exact rational arithmetic for every
+     * base, adjusted-base (all CR/IR/AR), temporal and environmental step.
+     */
     private static function round(float $value): float
     {
-        $rounded = round($value, 1);
+        $rounded = floor($value * 10 + 0.5 + 1e-9) / 10;
 
         return $rounded == 0.0 ? 0.0 : $rounded;
     }

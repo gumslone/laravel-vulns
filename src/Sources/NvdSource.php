@@ -271,7 +271,7 @@ class NvdSource extends AbstractSource
         [$v4Score, $v4Vector] = $this->cvssMetric($cve['metrics'] ?? [], ['cvssMetricV40']);
 
         $bestScore = $v4Score ?? $v3Score ?? $v2Score;
-        $severity = $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore) : SeverityLevel::Unknown;
+        $severity = $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore, $v4Score === null && $v3Score === null ? 2 : null) : SeverityLevel::Unknown;
 
         $cwes = [];
         foreach ($cve['weaknesses'] ?? [] as $weakness) {
@@ -340,7 +340,7 @@ class NvdSource extends AbstractSource
 
         // Judge by the queried product's own ranges: a sibling product's
         // "< 9.0.0" says nothing about this one. (When no vulnerable match
-        // names it — a platform-only match — every range is considered.)
+        // names it, see below.)
         $product = strtolower(($cpe['vendor'] ?? '').':'.($cpe['product'] ?? ''));
         $own = array_values(array_filter($ranges, fn (array $r) => $r['product'] === $product));
         if ($own !== []) {
@@ -348,11 +348,47 @@ class NvdSource extends AbstractSource
             $own = VersionRange::relevantTo($own, $lookupProduct, $package->ecosystem) ?: $own;
         }
 
+        // No vulnerable match names the queried product. If the record does
+        // name it — only in `vulnerable: false` matches, the running-on
+        // platform (WordPress core under a plugin CVE) — it is not affected:
+        // judging the platform's version by the plugin's "< 7.0" would be
+        // arbitrary either way. Only when it is not named at all (matched
+        // through a CPE alias) are the other products' ranges the evidence.
+        if ($own === [] && isset($cpe['vendor'], $cpe['product']) && self::namedOnlyAsPlatform($cve['configurations'] ?? [], $product)) {
+            return false;
+        }
+
         // VersionRange is fail-safe where raw version_compare is not: it
         // refuses to order "1.1.1k" or "5.3.0.RELEASE" rather than sort them
         // below the bound and clear a vulnerable package. Only a provable
         // "outside every range" drops the CVE.
         return VersionRange::isVulnerable($package->version, $own ?: $ranges) !== false;
+    }
+
+    /**
+     * Whether "vendor:product" occurs in the configurations, and only in
+     * `vulnerable: false` cpeMatches (a platform the vulnerable product runs
+     * on). Parsed as configurationRanges() tags its ranges, so the two agree.
+     */
+    private static function namedOnlyAsPlatform(mixed $configurations, string $product): bool
+    {
+        $named = false;
+        foreach (is_array($configurations) ? $configurations : [] as $config) {
+            foreach ((array) ($config['nodes'] ?? []) as $node) {
+                foreach ((array) ($node['cpeMatch'] ?? []) as $match) {
+                    $parts = CpeResolver::split23((string) ($match['criteria'] ?? ''));
+                    if (strtolower(($parts[3] ?? '').':'.($parts[4] ?? '')) !== $product) {
+                        continue;
+                    }
+                    if (($match['vulnerable'] ?? true) !== false) {
+                        return false; // named as vulnerable after all — not a platform-only mention
+                    }
+                    $named = true;
+                }
+            }
+        }
+
+        return $named;
     }
 
     private function isDisputed(array $cve, ?string $description): bool

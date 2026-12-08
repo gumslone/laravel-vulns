@@ -15,7 +15,8 @@ it('scores CVSS v4.0 vectors exactly like the FIRST reference calculator', funct
     'local low priv' => ['CVSS:4.0/AV:L/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N', 8.5],
     'physical' => ['CVSS:4.0/AV:P/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N', 7.0],
     'threat metric ignored by the base score' => ['CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/E:U', 9.3],
-    'subsequent safety' => ['CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:N/SC:H/SI:S/SA:S', 7.2],
+    // 'subsequent safety' (base SI:S/SA:S => 7.2) removed in 1.23.3: S is not
+    // a legal BASE value — see CvssFixes1233Test for the MSI:S / MSA:S form.
 ]);
 
 it('rejects malformed v4 vectors instead of guessing', function () {

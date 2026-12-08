@@ -230,14 +230,21 @@ class CveSearchSource extends AbstractSource
             // the fkie_nvd copy carries the queried product's own NVD range.
             // Take the ranges of the copy that speaks most directly about the
             // queried product.
+            //
+            // The merged record is built from every copy, so its checksum is
+            // that of all of them (order-independent): a consumer that skips
+            // re-saving on an unchanged checksum must see a change to ANY
+            // copy, and feed order must not flip it between runs.
             $vulns = [];
             $rangesFrom = [];
+            $checksums = [];
             foreach ($items as $item) {
                 $vuln = $this->parseCve($item, $productByPath[$path] ?? null);
                 if ($vuln === null) {
                     continue;
                 }
                 $id = $vuln->vulnId;
+                $checksums[$id][] = $vuln->rawDataChecksum;
                 if (! isset($vulns[$id])) {
                     $vulns[$id] = $vuln;
                     $rangesFrom[$id] = $vuln;
@@ -251,8 +258,16 @@ class CveSearchSource extends AbstractSource
                 }
             }
             foreach ($vulns as $id => $vuln) {
+                $override = [];
                 if ($rangesFrom[$id]->affectedRanges !== $vuln->affectedRanges) {
-                    $vulns[$id] = VulnerabilityData::fromArray(['affected_ranges' => $rangesFrom[$id]->affectedRanges] + $vuln->toArray());
+                    $override['affected_ranges'] = $rangesFrom[$id]->affectedRanges;
+                }
+                $checksum = VulnerabilityData::combinedChecksum(...$checksums[$id]);
+                if ($checksum !== $vuln->rawDataChecksum) {
+                    $override['raw_data_checksum'] = $checksum;
+                }
+                if ($override !== []) {
+                    $vulns[$id] = VulnerabilityData::fromArray($override + $vuln->toArray());
                 }
             }
             foreach ($keysByPath[$path] as $key) {
@@ -428,7 +443,10 @@ class CveSearchSource extends AbstractSource
             }
         }
 
-        $severity = SeverityLevel::fromCvssScore($cvssV4Score ?? $cvssV3Score ?? $cvssV2Score);
+        $severity = SeverityLevel::fromCvssScore(
+            $cvssV4Score ?? $cvssV3Score ?? $cvssV2Score,
+            $cvssV4Score === null && $cvssV3Score === null ? 2 : null,
+        );
 
         $references = $item['references'] ?? array_column($cna['references'] ?? [], 'url');
         $references = is_array($references) ? $references : [];
@@ -515,12 +533,26 @@ class CveSearchSource extends AbstractSource
             $entries = $this->forProduct($entries, $product);
 
             foreach ($entries as $entry) {
+                $label = self::entryProduct($entry, $product);
+                // An entry that cannot be read blanks the record — unless it
+                // is plainly about ANOTHER product (forProduct() keeps every
+                // entry of a block none of whose entries names ours, often an
+                // ADP block). Its ranges would be tagged with that product and
+                // never judge ours, so its unreadable rows must not discard
+                // the queried product's own readable ranges either. An entry
+                // naming no product at all may be ours: it still blanks.
+                $foreign = self::isOtherProduct($label, $product);
+
                 // defaultStatus "affected" (the Linux-kernel CNA pattern):
                 // every version NOT listed unaffected is affected, so the
                 // affected rows alone are far narrower than the truth —
                 // "5.10 affected" next to "< 5.10 / >= 6.8 unaffected" means
                 // all of 5.10 … 6.7, not the 5.10 line. Undeterminable.
                 if (strcasecmp(trim((string) ($entry['defaultStatus'] ?? '')), 'affected') === 0) {
+                    if ($foreign) {
+                        continue;
+                    }
+
                     return [];
                 }
 
@@ -531,18 +563,27 @@ class CveSearchSource extends AbstractSource
                 // either no version data or inverted defaultStatus/unaffected
                 // listing we can't express. Undeterminable.
                 if ($versions->isEmpty()) {
+                    if ($foreign) {
+                        continue;
+                    }
+
                     return [];
                 }
 
-                $label = self::entryProduct($entry, $product);
                 $platform = self::entryPlatform($entry);
+                $readable = [];
                 foreach ($versions as $v) {
                     $range = $this->rangeFromVersionEntry($v);
                     if ($range === null) {
+                        if ($foreign) {
+                            continue 2; // the whole entry is unreadable — skip it, not half of it
+                        }
+
                         return [];
                     }
-                    $ranges[] = $this->tagged($range, $label, $platform);
+                    $readable[] = $this->tagged($range, $label, $platform);
                 }
+                array_push($ranges, ...$readable);
             }
         }
 
@@ -560,6 +601,16 @@ class CveSearchSource extends AbstractSource
         }
 
         return $ranges;
+    }
+
+    /**
+     * Whether an affected entry's "vendor:product" label plainly names a
+     * product other than the queried one. False when there is no queried
+     * product or the entry names none — then it may be ours.
+     */
+    private static function isOtherProduct(?string $label, ?string $product): bool
+    {
+        return $product !== null && $label !== null && ! VersionRange::sameProduct($label, $product);
     }
 
     /** @return array{range: string, source: string, product?: string, platform?: string} */
@@ -580,7 +631,7 @@ class CveSearchSource extends AbstractSource
     {
         $platforms = [];
         foreach ((array) ($entry['cpes'] ?? []) as $cpe) {
-            $parts = is_string($cpe) ? explode(':', $cpe) : [];
+            $parts = is_string($cpe) ? CpeResolver::split23($cpe) : [];
             if (($parts[0] ?? '') !== 'cpe' || ($parts[1] ?? '') !== '2.3') {
                 return null;
             }
@@ -605,7 +656,7 @@ class CveSearchSource extends AbstractSource
 
         if ($product !== null) {
             foreach ((array) ($entry['cpes'] ?? []) as $cpe) {
-                $parts = is_string($cpe) ? explode(':', $cpe) : [];
+                $parts = is_string($cpe) ? CpeResolver::split23($cpe) : [];
                 if (strcasecmp((string) ($parts[4] ?? ''), $product) === 0) {
                     return strtolower($parts[3].':'.$parts[4]);
                 }
@@ -717,7 +768,7 @@ class CveSearchSource extends AbstractSource
                 return true;
             }
             foreach ((array) ($e['cpes'] ?? []) as $cpe) {
-                if (is_string($cpe) && strcasecmp((string) (explode(':', $cpe)[4] ?? ''), $product) === 0) {
+                if (is_string($cpe) && strcasecmp((string) (CpeResolver::split23($cpe)[4] ?? ''), $product) === 0) {
                     return true;
                 }
             }
@@ -856,6 +907,9 @@ class CveSearchSource extends AbstractSource
                 }
 
                 $range = $this->rangeFromVersionEntry(['version' => $value]);
+                if ($range === null && self::isOtherProduct($label, $product)) {
+                    continue; // another product's unreadable row says nothing about ours
+                }
                 yield $range === null ? null : [$range, $label];
             }
         }

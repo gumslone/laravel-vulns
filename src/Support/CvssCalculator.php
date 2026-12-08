@@ -113,8 +113,13 @@ class CvssCalculator
     }
 
     /**
-     * Temporal score for a vector, factoring in Exploit Code Maturity (E),
-     * Remediation Level (RL), and Report Confidence (RC). Null on parse error.
+     * Temporal score — base × the temporal group: E / RL / RC for v2 and v3,
+     * the Threat metric (E) for v4. Temporal metrics the vector already
+     * carries apply, and $modifiers override them ('X' / null / '' are
+     * no-ops, as on every path). Environmental metrics — in the vector or in
+     * $modifiers — are not part of a temporal score and are left out on
+     * every version; use environmental() for the full score. Null on a parse
+     * error or an illegal modifier value.
      *
      * @param  array<string, string>  $modifiers  e.g. ['E' => 'F', 'RL' => 'O']
      */
@@ -122,27 +127,31 @@ class CvssCalculator
     {
         switch (CvssVector::majorVersionOf($baseVector)) {
             case 4: // v4 has a single threat metric; the MacroVector scores it natively
-                return Cvss4::environmental($baseVector, array_intersect_key(
+                $threat = CvssVector::parse($baseVector)?->withoutEnvironmental();
+
+                return $threat === null ? null : (Cvss4::environmental($threat->toString(), array_intersect_key(
                     array_change_key_case($modifiers, CASE_UPPER), ['E' => true],
-                ))['score'] ?? null;
+                ))['score'] ?? null);
             case 2:
                 return Cvss2::temporalScore($baseVector, $modifiers);
         }
 
-        $base = $this->baseScore($baseVector);
-        if ($base === null) {
+        $metrics = $this->parse($baseVector);
+        $modifiers = $this->modifiers($modifiers);
+        if ($metrics === null || $modifiers === null) {
             return null;
         }
 
-        $modifiers = $this->modifiers($modifiers);
-
-        return $modifiers === null ? null : $this->roundUp($base * $this->temporalFactor($modifiers));
+        return $this->roundUp($this->computeBase($metrics) * $this->temporalFactor($modifiers + $this->ownModifiers($metrics)));
     }
 
     /**
      * Recompute the environmental score after applying modified base metrics,
-     * security requirements, and the temporal group. Metrics left as 'X' (or
-     * omitted) fall back to the corresponding base value.
+     * security requirements, and the temporal group. Temporal and
+     * environmental metrics the vector already carries apply; $modifiers
+     * override them, and the returned vector carries both. Metrics set
+     * nowhere (or 'X') fall back to the corresponding base value. Same
+     * semantics for v2, v3 and v4 vectors.
      *
      * @param  array<string, string>  $modifiers  e.g. ['MAV' => 'L', 'CR' => 'H', 'E' => 'F']
      * @return array{score: float, vector: string}|null
@@ -152,11 +161,13 @@ class CvssCalculator
         // v4.0 recalculation is native to the MacroVector algorithm — route
         // there so assessors can adjust v4-only advisories too. v4 modifier
         // keys differ (MVC/MVI/MVA/MSC/MSI/MSA/MAT instead of MC/MI/MA/MS).
-        if (str_starts_with(ltrim($baseVector), 'CVSS:4.0/')) {
-            return Cvss4::environmental($baseVector, $modifiers);
-        }
-        if (CvssVector::majorVersionOf($baseVector) === 2) {
-            return Cvss2::environmental($baseVector, $modifiers);
+        // Routed exactly as baseScore() routes, so a lowercase or
+        // parenthesised v4 vector reaches the v4 calculator here too.
+        switch (CvssVector::majorVersionOf($baseVector)) {
+            case 4:
+                return Cvss4::environmental($baseVector, $modifiers);
+            case 2:
+                return Cvss2::environmental($baseVector, $modifiers);
         }
 
         $base = $this->parse($baseVector);
@@ -169,6 +180,7 @@ class CvssCalculator
         if ($modifiers === null) {
             return null;
         }
+        $modifiers += $this->ownModifiers($base);
 
         $get = fn (string $modified, string $baseKey) => (($modifiers[$modified] ?? 'X') !== 'X')
             ? $modifiers[$modified]
@@ -255,6 +267,18 @@ class CvssCalculator
         }
 
         return $applied;
+    }
+
+    /**
+     * The temporal / environmental metrics a parsed vector itself carries
+     * ("X" dropped) — applied under any explicitly passed modifier.
+     *
+     * @param  array<string, string>  $metrics  parse() output
+     * @return array<string, string>
+     */
+    private function ownModifiers(array $metrics): array
+    {
+        return $this->modifiers($metrics) ?? [];
     }
 
     /**

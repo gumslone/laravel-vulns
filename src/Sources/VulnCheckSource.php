@@ -80,7 +80,7 @@ class VulnCheckSource extends AbstractSource
         }
 
         // CVE-id-indexed APIs are case-sensitive; normalize like the CVE list.
-        $vulnId = strtoupper($vulnId);
+        $vulnId = strtoupper(trim($vulnId));
 
         try {
             // The Bearer header rides on the request (not only the default
@@ -144,7 +144,7 @@ class VulnCheckSource extends AbstractSource
             source: 'vulncheck',
             summary: $description ? mb_substr($description, 0, 255) : null,
             details: $description,
-            severity: $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore) : SeverityLevel::Unknown,
+            severity: $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore, $v4Score === null && $v3Score === null ? 2 : null) : SeverityLevel::Unknown,
             cvssV3Score: $v3Score,
             cvssV3Vector: $v3Vector,
             cvssV2Score: $v2Score,

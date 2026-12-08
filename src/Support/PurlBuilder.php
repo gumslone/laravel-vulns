@@ -226,7 +226,9 @@ class PurlBuilder
     /**
      * Per-type canonical casing/spelling from the purl type definitions:
      * names are case-insensitive on these registries, so one package must
-     * not end up with two purls.
+     * not end up with two purls. Only where the spec says so: an RPM name
+     * is case-sensitive (NetworkManager, SDL2 — only its vendor namespace is
+     * lowercased), and folding it would name another package.
      *
      * @return array{0: ?string, 1: string} [namespace, name]
      */
@@ -236,7 +238,8 @@ class PurlBuilder
 
         return match ($type) {
             'pypi' => [$namespace, str_replace('_', '-', strtolower($name))],
-            'github', 'bitbucket', 'gitlab', 'composer', 'npm', 'deb', 'rpm', 'apk', 'alpm', 'hex', 'pub' => [$namespace === null ? null : strtolower($namespace), strtolower($name)],
+            'github', 'bitbucket', 'gitlab', 'composer', 'npm', 'deb', 'apk', 'alpm', 'hex', 'pub' => [$namespace === null ? null : strtolower($namespace), strtolower($name)],
+            'rpm' => [$namespace === null ? null : strtolower($namespace), $name],
             default => [$namespace, $name],
         };
     }

@@ -67,7 +67,7 @@ class MitreCveSource extends AbstractSource
         }
 
         // The CVE Services API 400s (not 404s) on lowercase ids.
-        $vulnId = strtoupper($vulnId);
+        $vulnId = strtoupper(trim($vulnId));
 
         try {
             $response = $this->http->get('cve/'.rawurlencode($vulnId));
@@ -143,7 +143,7 @@ class MitreCveSource extends AbstractSource
             source: 'mitre',
             summary: $summary !== null ? mb_substr($summary, 0, 255) : null,
             details: $summary,
-            severity: $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore) : SeverityLevel::Unknown,
+            severity: $bestScore !== null ? SeverityLevel::fromCvssScore($bestScore, $v4Score === null && $v3Score === null ? 2 : null) : SeverityLevel::Unknown,
             cvssV3Score: $v3Score,
             cvssV3Vector: $v3Vector,
             cvssV2Score: $v2Score,

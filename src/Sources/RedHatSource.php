@@ -187,10 +187,11 @@ class RedHatSource extends AbstractSource
         if (! $this->knowsId($vulnId)) {
             return null;
         }
+        // Red Hat serves CVE detail pages under the uppercase id only.
+        $vulnId = strtoupper(trim($vulnId));
 
         try {
-            // Red Hat serves CVE detail pages under the uppercase id only.
-            $response = $this->http->get('cve/'.rawurlencode(strtoupper($vulnId)).'.json');
+            $response = $this->http->get('cve/'.rawurlencode($vulnId).'.json');
 
             return $this->parseEntry($this->decode($response, "Red Hat lookup of {$vulnId}"));
         } catch (BadResponseException $e) {

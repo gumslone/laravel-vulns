@@ -44,9 +44,11 @@ trait BuildsCpeRanges
                     }
 
                     // cpe:2.3:part:vendor:product:version:update:…
-                    $cpe = explode(':', (string) ($match['criteria'] ?? ''));
+                    // Split at unquoted colons only: an escaped "1\:2.0" epoch
+                    // must not shift version, update and target_sw.
+                    $cpe = CpeResolver::split23((string) ($match['criteria'] ?? ''));
                     if ($clauses === []) {
-                        $version = $cpe[5] ?? '*';
+                        $version = stripslashes($cpe[5] ?? '*');
                         if ($version === '*' || $version === '-' || $version === '') {
                             $clauses[] = '*';
                         } else {
