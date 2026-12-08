@@ -142,11 +142,16 @@ class InstallCommand extends Command
         foreach ($search->sources() as $source) {
             /** @var Source $source */
             try {
-                $vulns = $search->only($source->name())->searchPurl('pkg:npm/lodash@4.17.20');
-                $errors = $search->only($source->name())->errors();
+                // One instance for the search and its errors: only() returns
+                // a fresh copy each call, whose errors() would always be empty.
+                $one = $search->only($source->name());
+                $vulns = $one->searchPurl('pkg:npm/lodash@4.17.20');
+                $errors = $one->errors();
                 if ($errors !== []) {
                     $failed = true;
                     $this->components->twoColumnDetail($source->name(), '<fg=red>'.reset($errors).'</>');
+                } elseif (($one->coverage()[0]['queried'] ?? []) === []) {
+                    $this->components->twoColumnDetail($source->name(), '<fg=yellow>skipped — cannot look up npm packages</>');
                 } else {
                     $this->components->twoColumnDetail($source->name(), '<fg=green>'.count($vulns).' advisories</>');
                 }

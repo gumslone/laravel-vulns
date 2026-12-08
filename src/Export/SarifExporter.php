@@ -45,7 +45,12 @@ final class SarifExporter
                     ], fn ($v) => $v !== null),
                 ];
 
-                $fix = VersionRange::recommendedFix($package->version, $vuln->fixedVersions);
+                // This package's own fixes: a multi-package advisory lists a
+                // sibling's too, which is no upgrade path for this one.
+                $fix = VersionRange::recommendedFix(
+                    $package->version,
+                    VersionRange::fixedVersionsFor($vuln->fixedVersions, $vuln->affectedRanges, $package->name, $package->ecosystem),
+                );
                 $sarifResults[] = [
                     'ruleId' => $vuln->vulnId,
                     'level' => match ($vuln->severity->value) {

@@ -123,10 +123,33 @@ class OsvSource extends AbstractSource
                     throw new \RuntimeException("OSV batch query failed: {$e->getMessage()}", 0, $e);
                 }
 
-                // Results come back in query order
+                // Results come back in query order, one per query. A body
+                // without that list is no answer at all; a list that runs out
+                // early leaves the queries past its end unanswered — never
+                // "no known vulnerabilities" for them.
+                if (! is_array($data['results'] ?? null)) {
+                    $this->log('warning', '[vulns] OSV batch query returned no results list');
+
+                    throw new \RuntimeException('OSV batch query failed: the response carried no results list');
+                }
+                $answers = array_values($data['results']);
+                $unanswered = [];
+                foreach ($keys as $i => $key) {
+                    if (! is_array($answers[$i] ?? null)) {
+                        $unanswered[] = $key;
+                    }
+                }
+                if ($unanswered !== []) {
+                    $this->warn(
+                        sprintf('querybatch answered %d of %d queries', count($keys) - count($unanswered), count($keys)),
+                        ['packages' => array_map(fn ($key) => $packages[$key]->name, $unanswered)],
+                        $unanswered,
+                    );
+                }
+
                 $next = [];
-                foreach (array_values($data['results'] ?? []) as $i => $result) {
-                    if (! isset($keys[$i])) {
+                foreach ($answers as $i => $result) {
+                    if (! isset($keys[$i]) || ! is_array($result)) {
                         continue;
                     }
                     $key = $keys[$i];
@@ -439,11 +462,35 @@ class OsvSource extends AbstractSource
             'ecosystem' => $this->mapEcosystem($package->ecosystem),
         ]];
 
-        // OSV matches an exact version. For a constraint ("^1.6.0", "1.x") it
-        // would answer nothing; asked without a version it returns every
-        // advisory of the package, and the affected ranges those carry are
-        // what the caller's version filter overlaps the constraint with.
-        return VersionSet::isRange($package->version) ? $coordinates : ['version' => $package->version] + $coordinates;
+        // OSV matches an exact version. For a constraint ("^1.6.0", "1.x") —
+        // or something that is no version at all ("dev-master", "1.x-dev",
+        // "latest", a git ref) — it would answer nothing; asked without a
+        // version it returns every advisory of the package, and the affected
+        // ranges those carry are what the caller's version filter overlaps
+        // the constraint with (or keeps as can't-tell).
+        return VersionSet::isRange($package->version) || ! self::isVersionLiteral($package->version)
+            ? $coordinates
+            : ['version' => $package->version] + $coordinates;
+    }
+
+    /**
+     * Whether a version names a release OSV can match exactly: it starts
+     * with a digit (after an optional "v") and is neither a Composer
+     * branch alias ("1.x-dev", "2.0.x-dev") nor a commit hash. Ecosystem
+     * spellings VersionRange cannot order ("1.1.1k", "5.3.0.RELEASE",
+     * "1:2.3-4") still are: OSV orders them by the ecosystem's own rules.
+     */
+    private static function isVersionLiteral(?string $version): bool
+    {
+        $version = trim((string) $version);
+        if ($version === '') {
+            return true; // no version: nothing to send either way
+        }
+        $bare = ltrim($version, 'vV');
+
+        return preg_match('/^\d/', $bare) === 1
+            && preg_match('/(?:^|[.\-])x-dev$/i', $bare) !== 1
+            && preg_match('/^(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}$/i', $bare) !== 1;
     }
 
     private function mapEcosystem(string $ecosystem): ?string
@@ -460,7 +507,9 @@ class OsvSource extends AbstractSource
             'golang' => 'Go',
             'cargo' => 'crates.io',
             'gem' => 'RubyGems',
-            'cocoapods' => 'CocoaPods',
+            // No 'cocoapods': OSV has no CocoaPods ecosystem, and an invalid
+            // ecosystem 400s the whole querybatch. Unmapped, pods are
+            // reported as not covered rather than clean.
             'pub' => 'Pub',
             'hex' => 'Hex',
             'swift' => 'SwiftURL',

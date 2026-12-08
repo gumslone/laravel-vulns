@@ -22,8 +22,10 @@ use Illuminate\Console\Command;
  *   php artisan vulns:audit --lock=frontend/package-lock.json
  *
  * Exit codes — made for CI: 0 nothing at or above the threshold, 1 findings,
- * 2 bad input, 3 nothing found BUT a source failed (inconclusive — never a
- * green build on an outage; pass --ignore-errors to accept it).
+ * 2 bad input, 3 nothing found BUT a source failed or no source could look a
+ * package up (inconclusive — never a green build on an outage or a gap in
+ * coverage; --ignore-errors accepts a source failure, never a package that
+ * no source looked at).
  */
 class AuditCommand extends Command
 {
@@ -36,7 +38,7 @@ class AuditCommand extends Command
         {--source=* : Query only these sources (osv, github, nvd, …)}
         {--format=table : table, json or sarif}
         {--include-withdrawn : Include withdrawn / rejected advisories}
-        {--ignore-errors : Exit 0 when nothing was found even though a source failed}';
+        {--ignore-errors : Exit 0 when nothing was found even though a source failed (packages no source could look up still fail)}';
 
     protected $description = 'Audit the application\'s composer.lock / package-lock.json for known vulnerabilities';
 
@@ -89,14 +91,21 @@ class AuditCommand extends Command
                 'inconclusive' => array_map(fn ($key) => $packages[$key]->name, $report->inconclusiveKeys()),
             ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)),
             'sarif' => $this->line((string) json_encode(SarifExporter::export($packages, $findings, $locations), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)),
-            default => $this->renderTable($packages, $findings, $report->errors),
+            default => $this->renderTable($packages, $findings, $report->errors, $report->inconclusiveKeys()),
         };
 
         if ($findings !== []) {
             return self::FAILURE;
         }
 
-        return $report->isComplete() || $this->option('ignore-errors') ? self::SUCCESS : self::INCONCLUSIVE;
+        // Not one source looked these packages up (a disabled --source, an
+        // ecosystem nobody maps): an empty answer for them is no answer.
+        $uncovered = array_filter($report->inconclusiveKeys(), fn ($key) => ($report->coverage[$key]['queried'] ?? []) === []);
+        if ($uncovered !== []) {
+            return self::INCONCLUSIVE;
+        }
+
+        return ($report->isComplete() && $report->inconclusiveKeys() === []) || $this->option('ignore-errors') ? self::SUCCESS : self::INCONCLUSIVE;
     }
 
     /**
@@ -147,16 +156,25 @@ class AuditCommand extends Command
      * @param  array<string, PackageData>  $packages
      * @param  array<string, VulnerabilityData[]>  $findings
      * @param  array<string, string>  $errors
+     * @param  array<int, int|string>  $inconclusive  package keys no source fully looked up
      */
-    private function renderTable(array $packages, array $findings, array $errors): void
+    private function renderTable(array $packages, array $findings, array $errors, array $inconclusive = []): void
     {
         foreach ($errors as $source => $error) {
             $this->components->warn("{$source}: {$error}");
         }
+        if ($inconclusive !== []) {
+            $names = array_map(fn ($key) => $packages[$key]->name.($packages[$key]->version !== null ? '@'.$packages[$key]->version : ''), $inconclusive);
+            $this->components->warn(sprintf(
+                'Not fully checked (no source looked %s up, or one failed): %s%s',
+                count($names) === 1 ? 'it' : 'them', implode(', ', array_slice($names, 0, 20)),
+                count($names) > 20 ? sprintf(' … and %d more', count($names) - 20) : '',
+            ));
+        }
 
         if ($findings === []) {
             $this->components->info(sprintf(
-                $errors === [] ? 'No known vulnerabilities in %d packages.' : 'Nothing found in %d packages — but a source failed, so this is inconclusive.',
+                $errors === [] && $inconclusive === [] ? 'No known vulnerabilities in %d packages.' : 'Nothing found in %d packages — but a source failed or could not look some packages up, so this is inconclusive.',
                 count($packages),
             ));
 
@@ -173,7 +191,10 @@ class AuditCommand extends Command
                     $v->severity->value,
                     $v->effectiveCvssScore() ?? '—',
                     $v->isActivelyExploited() ? 'yes' : 'no',
-                    VersionRange::recommendedFix($packages[$key]->version, $v->fixedVersions) ?? '—',
+                    VersionRange::recommendedFix(
+                        $packages[$key]->version,
+                        VersionRange::fixedVersionsFor($v->fixedVersions, $v->affectedRanges, $packages[$key]->name, $packages[$key]->ecosystem),
+                    ) ?? '—',
                     $v->sourceUrl,
                 ];
             }

@@ -87,15 +87,21 @@ class OssIndexSource extends AbstractSource
         }
 
         // The response echoes each coordinate; index on a normalised form
-        // (lowercase, percent-decoded, qualifiers/subpath stripped) because
-        // the server canonicalises purl case AND encoding — an exact-string
-        // match would silently drop those reports.
-        $coordinateAliases = [];
-        foreach (array_keys($keysByCoordinate) as $coordinate) {
-            $coordinateAliases[self::normalizeCoordinate($coordinate)] = $coordinate;
+        // (lowercase, percent-decoded, qualifiers/subpath stripped, "v"-less
+        // version, PEP 503 name for PyPI) because the server canonicalises
+        // all of these — an exact-string match would silently drop those
+        // reports. Coordinates that differ only in what the server strips
+        // (pkg:deb/…?arch=amd64 and ?arch=arm64) are one question: asked
+        // once, and the answer goes to every input behind it.
+        $keysByNormal = [];
+        $askByNormal = [];
+        foreach ($keysByCoordinate as $coordinate => $keys) {
+            $normal = self::normalizeCoordinate((string) $coordinate);
+            $askByNormal[$normal] ??= (string) $coordinate;
+            $keysByNormal[$normal] = array_merge($keysByNormal[$normal] ?? [], $keys);
         }
 
-        $chunks = array_chunk(array_keys($keysByCoordinate), self::MAX_COORDINATES);
+        $chunks = array_chunk(array_values($askByNormal), self::MAX_COORDINATES);
 
         $requests = function () use ($chunks) {
             foreach ($chunks as $index => $coordinates) {
@@ -110,10 +116,11 @@ class OssIndexSource extends AbstractSource
         // the pool run and throw once the pool has drained.
         $failed = 0;
         $firstReason = null;
+        $answered = [];
 
         $pool = new Pool($this->http, $requests(), [
             'concurrency' => (int) $this->config('max_concurrency', 4),
-            'fulfilled' => function ($response) use (&$results, &$failed, &$firstReason, $packages, $keysByCoordinate, $coordinateAliases) {
+            'fulfilled' => function ($response) use (&$results, &$failed, &$firstReason, &$answered, $packages, $keysByNormal) {
                 $reports = json_decode($response->getBody()->getContents(), true);
                 if (! is_array($reports)) {
                     $failed++;
@@ -127,11 +134,12 @@ class OssIndexSource extends AbstractSource
                         continue;
                     }
 
-                    $coordinate = $coordinateAliases[self::normalizeCoordinate((string) ($report['coordinates'] ?? ''))] ?? null;
-                    $keys = $coordinate !== null ? ($keysByCoordinate[$coordinate] ?? []) : [];
+                    $normal = self::normalizeCoordinate((string) ($report['coordinates'] ?? ''));
+                    $keys = $keysByNormal[$normal] ?? [];
                     if ($keys === []) {
                         continue;
                     }
+                    $answered[$normal] = true;
 
                     // All keys behind one coordinate carry the same purl type,
                     // hence the same ecosystem — safe to read off the first.
@@ -164,6 +172,16 @@ class OssIndexSource extends AbstractSource
             throw new \RuntimeException(sprintf(
                 'OSS Index: %d of %d requests failed: %s', $failed, count($chunks), $firstReason,
             ));
+        }
+
+        // A coordinate the report never mentions was not answered — its
+        // packages are not "clean", they were not looked at.
+        $unanswered = array_diff_key($keysByNormal, $answered);
+        if ($unanswered !== []) {
+            $this->warn(
+                sprintf('no report for %d of %d coordinate(s): %s', count($unanswered), count($keysByNormal), implode(', ', array_slice(array_keys($unanswered), 0, 5))),
+                [], array_merge(...array_values($unanswered)),
+            );
         }
 
         return $results;
@@ -263,8 +281,20 @@ class OssIndexSource extends AbstractSource
      */
     private static function normalizeCoordinate(string $coordinate): string
     {
-        $bare = preg_split('/[?#]/', $coordinate, 2)[0];
+        $bare = strtolower(rawurldecode(preg_split('/[?#]/', $coordinate, 2)[0]));
 
-        return strtolower(rawurldecode($bare));
+        // The version follows the LAST "@" (an npm scope's "@" sits before
+        // it); Go and others echo "1.10.0" for a requested "v1.10.0".
+        $at = strrpos($bare, '@');
+        $at = $at !== false && $at > (int) strrpos($bare, '/') ? $at : false;
+        $path = $at === false ? $bare : substr($bare, 0, $at);
+        $version = $at === false ? null : (string) preg_replace('/^v(?=\d)/', '', substr($bare, $at + 1));
+
+        // PyPI names compare per PEP 503: runs of "-", "_" and "." are one "-".
+        if (str_starts_with($path, 'pkg:pypi/')) {
+            $path = 'pkg:pypi/'.preg_replace('/[-_.]+/', '-', substr($path, 9));
+        }
+
+        return $version === null ? $path : "{$path}@{$version}";
     }
 }

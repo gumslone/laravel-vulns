@@ -153,11 +153,31 @@ class CveSearchSource extends AbstractSource
                         return;
                     }
 
+                    // A JSON body that is not a result list (`{"message": "Too
+                    // many requests"}`, `{"results": null, "error": …}`) is a
+                    // failed request, not "no vulnerabilities".
                     $items = $this->normaliseResults($data);
+                    if ($items === null) {
+                        $failed++;
+                        $firstReason ??= 'the response carried no results'.(is_scalar($data['message'] ?? $data['error'] ?? null) ? ': '.($data['message'] ?? $data['error']) : '');
+
+                        return;
+                    }
                     $itemsByPath[$path] = array_merge($itemsByPath[$path], $items);
 
                     $total = is_numeric($data['total_count'] ?? null) ? (int) $data['total_count'] : null;
                     $more = $total !== null ? count($itemsByPath[$path]) < $total : count($items) >= $perPage;
+                    if ($items === [] && $more && $total !== null) {
+                        // An empty page before the reported total: the rest
+                        // was never delivered — incomplete, and not cached.
+                        $truncated[$path] = true;
+                        $this->warn(
+                            sprintf('results for %s ended at %d of %d rows (empty page %d)', $path, count($itemsByPath[$path]), $total, $pending[$path]),
+                            [], $keysByPath[$path],
+                        );
+
+                        return;
+                    }
                     if ($items === [] || ! $more) {
                         return;
                     }
@@ -236,7 +256,13 @@ class CveSearchSource extends AbstractSource
                 }
             }
             foreach ($keysByPath[$path] as $key) {
-                $results[$key] = array_values($vulns);
+                // A record whose every range for the product is bound to
+                // another language runtime (CPE target_sw "ruby" for a PyPI
+                // package) is about a same-named library elsewhere.
+                $results[$key] = array_values(array_filter(
+                    $vulns,
+                    fn (VulnerabilityData $vuln) => ! VersionRange::onlyOtherPlatforms($vuln->affectedRanges, (string) ($productByPath[$path] ?? $packages[$key]->name), $packages[$key]->ecosystem),
+                ));
             }
         }
 
@@ -245,6 +271,8 @@ class CveSearchSource extends AbstractSource
 
     public function fetchById(string $vulnId): ?VulnerabilityData
     {
+        $vulnId = trim($vulnId);
+
         try {
             $response = $this->http->get($this->recordPath(rawurlencode($vulnId)));
             // An unknown id answers 200 with a literal `null` (cve-search) or
@@ -270,12 +298,18 @@ class CveSearchSource extends AbstractSource
      *   - classic wrapped:    {"results": [record, ...]}
      *   - Vulnerability-Lookup (cve.circl.lu since 2025): {"results":
      *     {"nvd": [[id, record], ...], "github": [[id, record], ...], ...}}
+     *
+     * Null when the body is none of them — an error object such as
+     * `{"message": "Too many requests"}` or `{"results": null}`.
      */
-    private function normaliseResults(array $data): array
+    private function normaliseResults(array $data): ?array
     {
-        $results = $data['results'] ?? $data;
-        if (! is_array($results)) {
-            return [];
+        if (array_is_list($data)) {
+            $results = $data; // classic bare list (an empty one included)
+        } elseif (array_key_exists('results', $data) && is_array($data['results'])) {
+            $results = $data['results'];
+        } else {
+            return null;
         }
 
         if (array_is_list($results)) {
@@ -481,6 +515,15 @@ class CveSearchSource extends AbstractSource
             $entries = $this->forProduct($entries, $product);
 
             foreach ($entries as $entry) {
+                // defaultStatus "affected" (the Linux-kernel CNA pattern):
+                // every version NOT listed unaffected is affected, so the
+                // affected rows alone are far narrower than the truth —
+                // "5.10 affected" next to "< 5.10 / >= 6.8 unaffected" means
+                // all of 5.10 … 6.7, not the 5.10 line. Undeterminable.
+                if (strcasecmp(trim((string) ($entry['defaultStatus'] ?? '')), 'affected') === 0) {
+                    return [];
+                }
+
                 $versions = collect($entry['versions'] ?? [])
                     ->filter(fn ($v) => is_array($v) && ($v['status'] ?? 'affected') === 'affected');
 
@@ -492,12 +535,13 @@ class CveSearchSource extends AbstractSource
                 }
 
                 $label = self::entryProduct($entry, $product);
+                $platform = self::entryPlatform($entry);
                 foreach ($versions as $v) {
                     $range = $this->rangeFromVersionEntry($v);
                     if ($range === null) {
                         return [];
                     }
-                    $ranges[] = $this->tagged($range, $label);
+                    $ranges[] = $this->tagged($range, $label, $platform);
                 }
             }
         }
@@ -518,10 +562,36 @@ class CveSearchSource extends AbstractSource
         return $ranges;
     }
 
-    /** @return array{range: string, source: string, product?: string} */
-    private function tagged(string $range, ?string $product): array
+    /** @return array{range: string, source: string, product?: string, platform?: string} */
+    private function tagged(string $range, ?string $product, ?string $platform = null): array
     {
-        return ['range' => $range, 'source' => $this->name()] + ($product !== null ? ['product' => $product] : []);
+        return ['range' => $range, 'source' => $this->name()]
+            + ($product !== null ? ['product' => $product] : [])
+            + ($product !== null && $platform !== null ? ['platform' => $platform] : []);
+    }
+
+    /**
+     * The language runtime an affected entry is bound to: the CPE target_sw
+     * (field 10) its `cpes` agree on, as BuildsCpeRanges reads it for NVD
+     * configurations. Null unless EVERY cpe names the same one — an entry
+     * with an unbound cpe, or cpes for several runtimes, is not bound.
+     */
+    private static function entryPlatform(array $entry): ?string
+    {
+        $platforms = [];
+        foreach ((array) ($entry['cpes'] ?? []) as $cpe) {
+            $parts = is_string($cpe) ? explode(':', $cpe) : [];
+            if (($parts[0] ?? '') !== 'cpe' || ($parts[1] ?? '') !== '2.3') {
+                return null;
+            }
+            $platform = strtolower(stripslashes($parts[10] ?? ''));
+            if (in_array($platform, ['', '*', '-'], true)) {
+                return null;
+            }
+            $platforms[$platform] = true;
+        }
+
+        return count($platforms) === 1 ? (string) array_key_first($platforms) : null;
     }
 
     /**

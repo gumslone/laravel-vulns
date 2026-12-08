@@ -223,25 +223,53 @@ final class VersionSet
             return null;
         }
 
-        // Ascending; at the same version a closing event comes before an opening one.
-        usort($timeline, fn (array $a, array $b) => Version::order($a[0], $b[0])
-            ?: ($a[1] === 'introduced' ? 1 : 0) <=> ($b[1] === 'introduced' ? 1 : 0));
+        // Every pair must be orderable: a sort over a partial order is no order.
+        foreach ($timeline as $i => [$at]) {
+            foreach (array_slice($timeline, $i + 1) as [$other]) {
+                if (Version::order($at, $other) === null) {
+                    return null;
+                }
+            }
+        }
+        usort($timeline, fn (array $a, array $b) => (int) Version::order($a[0], $b[0]));
 
+        // Walk the events version by version. At one version a closing event
+        // ends the window opened BEFORE it ("introduced 0, fixed 1.0,
+        // introduced 1.0" reopens at 1.0); with nothing open, it bounds the
+        // window opened right there ("introduced 1.0, last_affected 1.0" is
+        // exactly 1.0, "introduced 1.0, fixed 1.0" is nothing).
         $intervals = [];
         $open = false;
         $start = null;
-        foreach ($timeline as [$at, $kind]) {
-            if ($kind === 'introduced') {
-                if (! $open) {
-                    $open = true;
-                    $start = $at === '0' ? null : $at;
+        for ($i = 0, $n = count($timeline); $i < $n;) {
+            $at = $timeline[$i][0];
+            $kinds = [];
+            while ($i < $n && Version::order($timeline[$i][0], $at) === 0) {
+                $kinds[$timeline[$i][1]] = true;
+                $i++;
+            }
+            $introduced = isset($kinds['introduced']);
+            $closes = isset($kinds['fixed']) || isset($kinds['limit']) || isset($kinds['last_affected']);
+            $inclusive = isset($kinds['last_affected']); // the wider reading when both close here
+
+            if ($open) {
+                if ($closes) {
+                    $intervals[] = [$start, true, $at, $inclusive];
+                    $open = false;
+                    if ($introduced) {
+                        [$open, $start] = [true, $at];
+                    }
                 }
 
                 continue;
             }
-            if ($open) {
-                $intervals[] = [$start, true, $at, $kind === 'last_affected'];
-                $open = false;
+            if ($introduced) {
+                $from = $at === '0' ? null : $at;
+                if (! $closes) {
+                    [$open, $start] = [true, $from];
+                } elseif ($inclusive) {
+                    $intervals[] = [$from, true, $at, true];
+                }
             }
         }
         if ($open) {
@@ -337,6 +365,13 @@ final class VersionSet
 
         if (! Version::isOrderable($version)) {
             return null;
+        }
+
+        // A partial version as an alternative ("5.4 || 5.5", "= 1.0"): npm
+        // reads "5.5" as the whole 5.5.x line, Composer as 5.5.0 — the
+        // wider reading wins.
+        if (in_array($operator, ['', '=', '=='], true) && preg_match('/^\d+(\.\d+)?$/', $version)) {
+            return [$version, true, self::bump(self::segments($version)), false];
         }
 
         return match ($operator) {

@@ -10,6 +10,7 @@ use Gumslone\Vulns\Data\VulnerabilityData;
 use Gumslone\Vulns\Enrichment\ThreatEnricher;
 use Gumslone\Vulns\Sources\AbstractSource;
 use Gumslone\Vulns\Support\VersionRange;
+use Gumslone\Vulns\Support\VersionSet;
 
 /**
  * Queries every enabled source and merges the answers.
@@ -253,7 +254,9 @@ class VulnSearch
 
         $found = $this->lookupByIds(array_keys($wanted), $this->completeAliases, 'aliases', 'CVEs', 'alias lookup');
 
-        return $found === [] ? $results : $this->fillFrom($results, $found);
+        // A completed id can link records the first merge had to keep apart:
+        // NVD's bare CVE-1 now carries GHSA-x, which Snyk reported on its own.
+        return $found === [] ? $results : array_map($this->merge(...), $this->fillFrom($results, $found));
     }
 
     /**
@@ -289,57 +292,132 @@ class VulnSearch
             return $results;
         }
 
-        $results = $this->fillFrom($results, $found);
         foreach ($results as $key => $vulns) {
-            if (! isset($packages[$key])) {
-                continue;
-            }
-            $package = $packages[$key];
-            $results[$key] = $this->affecting($package, array_map(function (VulnerabilityData $vuln) use ($package, $found): VulnerabilityData {
-                if (! isset($found[$vuln->vulnId]) || ! $this->needsRangeLookup($package, $vuln)) {
-                    return $vuln;
+            $package = $packages[$key] ?? null;
+            $vulns = array_map(function (VulnerabilityData $vuln) use ($package, $found): VulnerabilityData {
+                $extras = $found[$vuln->vulnId] ?? [];
+                // Judged on the record as the search left it, before the
+                // lookup's ranges are pooled in by the fill below.
+                if ($package !== null && $extras !== [] && $this->needsRangeLookup($package, $vuln)) {
+                    $vuln = $this->withLookupRanges($package, $vuln, $extras);
                 }
-                // The record's own ranges could not judge this version — that
-                // is why it was looked up — and the merge keeps a base's
-                // ranges over the other's, so a readable answer would never
-                // get a vote ("0.0.0 to unspecified" next to NVD's "< 1.16.0").
-                // For such a record the lookup's ranges are the evidence.
-                $ranges = array_merge(...array_map(fn (VulnerabilityData $extra) => $extra->affectedRanges, $found[$vuln->vulnId]));
+                foreach ($extras as $extra) {
+                    $vuln = $this->mergeOrdered($vuln, $extra);
+                }
 
-                return $ranges === [] ? $vuln : VulnerabilityData::fromArray(['affected_ranges' => $ranges] + $vuln->toArray());
-            }, $vulns));
+                return $vuln;
+            }, $vulns);
+            // The lookup may have linked ids (GitHub's GHSA answer names the
+            // CVE): records for one advisory become one before the judgement.
+            $vulns = $this->merge($vulns);
+            $results[$key] = $package === null ? $vulns : $this->affecting($package, $vulns);
         }
 
         return $results;
     }
 
     /**
-     * Worth a by-id lookup: the record's ranges can't judge the version, or
-     * every range that speaks about the package is open-ended ("affected
-     * from 0.0.0", "lessThan: unspecified") — a CNA's disclosure-time "no
-     * fix known", which NVD's later analysis bounds ("< 1.16.0").
+     * The by-id lookup's answer replaces only the record's "fix unknown"
+     * statements — open-ended ("affected from 1.0", "< unspecified") or
+     * unreadable ranges about this package — never a bounded, readable
+     * range another source gave: the lookup bounds what no one bounded, it
+     * does not overrule a source that did ("< 2.5" from EUVD stands next to
+     * NVD's "< 1.16.0"). A lookup that says nothing about this package
+     * replaces nothing; its ranges are only pooled in.
+     *
+     * @param  VulnerabilityData[]  $extras  the lookup's answers for this id
      */
-    private function needsRangeLookup(PackageData $package, VulnerabilityData $vuln): bool
+    private function withLookupRanges(PackageData $package, VulnerabilityData $vuln, array $extras): VulnerabilityData
     {
-        $ranges = VersionRange::relevantTo($vuln->affectedRanges, $package->name);
-        if (VersionRange::isVulnerable($package->version, $ranges) === null) {
-            return true;
+        $lookup = [];
+        foreach ($extras as $extra) {
+            $lookup = self::unionRanges($lookup, $extra->affectedRanges);
+        }
+        if ($lookup === [] || VersionRange::relevantTo($lookup, $package->name, $package->ecosystem) === []) {
+            return $vuln;
         }
 
-        $constraints = array_values(array_filter(array_map(
-            fn ($r) => is_array($r) ? ($r['range'] ?? null) : $r, $ranges,
-        ), 'is_string'));
+        $relevant = VersionRange::relevantTo($vuln->affectedRanges, $package->name, $package->ecosystem);
+        $kept = array_values(array_filter($vuln->affectedRanges, fn ($range) => ! (
+            (! self::isProductTagged($range) || in_array($range, $relevant, true))
+            && self::isUnknownFix((string) $package->version, $range)
+        )));
 
-        return $constraints !== [] && count(array_filter($constraints, self::isOpenEnded(...))) === count($constraints);
+        return VulnerabilityData::fromArray(['affected_ranges' => self::unionRanges($kept, $lookup)] + $vuln->toArray());
     }
 
     /**
-     * No readable upper bound: ">= 1.0", "> 1.0", or "0.0.0 to unspecified"
-     * — "from here on, fix unknown". A "<" whose version can't be read is
-     * no bound either.
+     * Worth a by-id lookup: nothing speaks about the package, or some range
+     * that does is a "fix unknown" statement — open-ended ("affected from
+     * 0.0.0", "lessThan: unspecified", a CNA's disclosure-time "no fix
+     * known", which NVD's later analysis bounds as "< 1.16.0") or unreadable
+     * — and no bounded, readable range already holds the version (then no
+     * answer could clear it). Judged on the merged record's pooled ranges,
+     * the same way withLookupRanges() replaces them.
+     */
+    private function needsRangeLookup(PackageData $package, VulnerabilityData $vuln): bool
+    {
+        $ranges = VersionRange::relevantTo($vuln->affectedRanges, $package->name, $package->ecosystem);
+        if ($ranges === []) {
+            return true;
+        }
+
+        $unknown = false;
+        foreach ($ranges as $range) {
+            if (self::isUnknownFix((string) $package->version, $range)) {
+                $unknown = true;
+            } elseif (VersionRange::isVulnerable($package->version, [$range]) === true) {
+                return false;
+            }
+        }
+
+        return $unknown;
+    }
+
+    /**
+     * A range that cannot settle the question for this version: unreadable,
+     * no version data at all (a product tag alone), or open-ended. An OSV
+     * event list that reads is the feed's curated statement and counts as
+     * bounded; a GIT range says nothing in version space and is left alone.
+     */
+    private static function isUnknownFix(string $version, mixed $range): bool
+    {
+        if (is_array($range) && ! isset($range['range']) && is_array($range['events'] ?? null)) {
+            return strtoupper((string) ($range['type'] ?? '')) !== 'GIT'
+                && VersionRange::isVulnerable($version, [$range]) === null;
+        }
+        $constraint = is_array($range) ? ($range['range'] ?? null) : $range;
+        if (! is_string($constraint) || trim($constraint) === '') {
+            return true;
+        }
+
+        return VersionRange::isVulnerable($version, [$range]) === null || self::isOpenEnded($constraint);
+    }
+
+    /** Whether a range is scoped to a named product (multi-product advisories). */
+    private static function isProductTagged(mixed $range): bool
+    {
+        return is_array($range) && is_string($range['product'] ?? null) && trim($range['product']) !== '';
+    }
+
+    /**
+     * No readable upper bound: ">= 1.0", "> 1.0", "*", or "0.0.0 to
+     * unspecified" — "from here on, fix unknown". A "<" whose version can't
+     * be read is no bound either; "^5.5" or "[5.5,5.6)" are bounded.
      */
     private static function isOpenEnded(string $constraint): bool
     {
+        $set = VersionSet::parse($constraint, allowBare: false);
+        if ($set !== null) {
+            foreach ($set as $interval) {
+                if ($interval[2] === null) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         foreach (array_map('trim', explode(',', $constraint)) as $clause) {
             if (preg_match('/^[<=]=?\s*v?\d/i', $clause) === 1) {
                 return false;
@@ -588,7 +666,9 @@ class VulnSearch
                 $incomplete = [];
                 if ($source instanceof AbstractSource && $source->warnings() !== []) {
                     $this->errors[$source->name()] = implode('; ', $source->warnings());
-                    $incomplete = $source->incompleteKeys();
+                    // A warning that names no package could concern any of
+                    // them: none of the source's answers counts as complete.
+                    $incomplete = $source->incompleteKeys() ?: $applicable;
                     $this->emit(new Events\SourceFailed($source->name(), $this->errors[$source->name()], partial: true));
                 }
                 foreach ($applicable as $key) {
@@ -625,14 +705,20 @@ class VulnSearch
      */
     private function affecting(PackageData $package, array $vulns): array
     {
-        if (! $this->filterByVersion || $package->version === null || trim($package->version) === '') {
+        if (! $this->filterByVersion) {
             return $vulns;
         }
+        $versioned = $package->version !== null && trim($package->version) !== '';
 
-        return array_values(array_filter($vulns, fn (VulnerabilityData $vuln) => VersionRange::isVulnerable(
-            $package->version,
-            VersionRange::relevantTo($vuln->affectedRanges, $package->name),
-        ) !== false));
+        return array_values(array_filter($vulns, fn (VulnerabilityData $vuln) =>
+            // Every range naming the package is bound to another language's
+            // runtime (Ruby msgpack for a PyPI msgpack): another product,
+            // whatever the version.
+            ! VersionRange::onlyOtherPlatforms($vuln->affectedRanges, $package->name, $package->ecosystem)
+            && (! $versioned || VersionRange::isVulnerable(
+                $package->version,
+                VersionRange::relevantTo($vuln->affectedRanges, $package->name, $package->ecosystem),
+            ) !== false)));
     }
 
     /**
@@ -732,6 +818,7 @@ class VulnSearch
         $fresh = $this->preferLatest ? $this : $this->preferLatest();
         $found = $fresh->fetchById($vulnId);
         $this->errors = $fresh->errors();
+        $this->coverage = $fresh->coverage();
 
         return $found;
     }
@@ -892,15 +979,19 @@ class VulnSearch
             kevSince: $base->kevSince ?? $other->kevSince,
             kevDueDate: $base->kevDueDate ?? $other->kevDueDate,
             usedInRansomware: $base->usedInRansomware || $other->usedInRansomware,
-            // One source retracting is a signal, not a majority vote — the
-            // flag survives the merge either way.
-            isWithdrawn: $base->isWithdrawn || $other->isWithdrawn,
+            // Withdrawn only when every merged record is: a withdrawn
+            // duplicate GHSA, or a rejected CVE alias, must not hide the live
+            // advisory it shares an id with. Who withdrew stays in
+            // extra['withdrawn_by'].
+            isWithdrawn: $base->isWithdrawn && $other->isWithdrawn,
             isDisputed: $base->isDisputed || $other->isDisputed,
             ssvc: $base->ssvc ?: $other->ssvc,
             aliases: $aliases,
             affectedEcosystems: $base->affectedEcosystems ?: $other->affectedEcosystems,
-            // Version evidence is the scarcest signal — keep whichever has it.
-            affectedRanges: $base->affectedRanges ?: $other->affectedRanges,
+            // Every record's ranges, pooled: GitHub sends one record per
+            // vulnerable range, and sources bound different lines. A union
+            // can only add "affected" or "can't tell" — it never clears.
+            affectedRanges: self::unionRanges($base->affectedRanges, $other->affectedRanges),
             // Pooled, the base's first: an EXPLOIT link or a fix only one feed
             // knows about must survive whichever record wins the merge.
             references: self::poolReferences($base->references, $other->references),
@@ -914,8 +1005,64 @@ class VulnSearch
             rawDataChecksum: $base->rawDataChecksum,
             // The pooled links must come FIRST: + is left-biased, and a pair-merge
             // has already stored a (shorter) source_urls in the base's extra.
-            extra: ['source_urls' => $sourceUrls] + $base->extra + $other->extra,
+            extra: ['source_urls' => $sourceUrls] + self::withdrawnBy($base, $other) + $base->extra + $other->extra,
         );
+    }
+
+    /**
+     * Which sources withdrew which ids, pooled across a merge — the signal
+     * stays visible even when a live record keeps the advisory open.
+     *
+     * @return array{withdrawn_by?: array<string, string[]>} source => ids
+     */
+    private static function withdrawnBy(VulnerabilityData $base, VulnerabilityData $other): array
+    {
+        $by = [];
+        foreach ([$base, $other] as $record) {
+            $listed = $record->extra['withdrawn_by'] ?? null;
+            if (is_array($listed)) {
+                foreach ($listed as $source => $ids) {
+                    $by[(string) $source] = array_merge($by[(string) $source] ?? [], array_map('strval', (array) $ids));
+                }
+            } elseif ($record->isWithdrawn) {
+                $by[$record->source][] = $record->vulnId;
+            }
+        }
+
+        return $by === [] ? [] : ['withdrawn_by' => array_map(fn (array $ids) => array_values(array_unique($ids)), $by)];
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>|string>  $a
+     * @param  array<int, array<string, mixed>|string>  $b
+     * @return array<int, array<string, mixed>|string> $a's ranges, then $b's not already present
+     */
+    private static function unionRanges(array $a, array $b): array
+    {
+        $seen = [];
+        $union = [];
+        foreach (array_merge($a, $b) as $range) {
+            $key = is_array($range) ? (string) json_encode(self::sortedKeys($range)) : 's:'.(is_scalar($range) ? (string) $range : '');
+            if (! isset($seen[$key])) {
+                $seen[$key] = true;
+                $union[] = $range;
+            }
+        }
+
+        return $union;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $value
+     * @return array<array-key, mixed>
+     */
+    private static function sortedKeys(array $value): array
+    {
+        if (! array_is_list($value)) {
+            ksort($value);
+        }
+
+        return array_map(fn ($v) => is_array($v) ? self::sortedKeys($v) : $v, $value);
     }
 
     /**

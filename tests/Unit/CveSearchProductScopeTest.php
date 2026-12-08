@@ -157,8 +157,42 @@ it('judges each Boost version by Boost\'s own range end to end', function () {
     expect($ids('1.73.0'))->toContain('CVE-2016-9840')->not->toContain('CVE-2013-0252')
         ->and($ids('1.75.0'))->toContain('CVE-2016-9840')
         ->and($ids('1.83.0'))->not->toContain('CVE-2016-9840')
-        // Kept: an unbounded boost_regex_library match, and the can't-tell record.
-        ->and($ids('1.83.0'))->toContain('CVE-2008-0171', 'CVE-2099-0001');
+        // CVE-2008-0171 names boost:boost 1.33 / 1.34 itself: the sibling
+        // boost_regex_library "*" does not decide about boost (1.23.2).
+        ->and($ids('1.83.0'))->not->toContain('CVE-2008-0171')
+        // Kept: the record that names only another product (can't tell).
+        ->and($ids('1.83.0'))->toContain('CVE-2099-0001');
+});
+
+it("lets a record's exact product decide, not a sibling whose name contains it", function () {
+    $r = fn (string $range, ?string $product = null) => ['range' => $range, 'source' => 'test'] + ($product !== null ? ['product' => $product] : []);
+    $kept = fn (array $ranges, string $package) => array_column(VersionRange::relevantTo($ranges, $package), 'range');
+
+    // CVE-2008-0171 as NVD lists it.
+    expect($kept([$r('= 1.33', 'boost:boost'), $r('= 1.34', 'boost:boost'), $r('*', 'boost:boost_regex_library')], 'boost'))->toBe(['= 1.33', '= 1.34'])
+        ->and($kept([$r('< 2.15.0', 'apache:log4j'), $r('< 2.17.0', 'apache:log4j-core')], 'log4j'))->toBe(['< 2.15.0'])
+        ->and($kept([$r('< 1.0'), $r('= 1.33', 'boost:boost'), $r('*', 'boost:boost_regex_library')], 'boost'))->toBe(['< 1.0', '= 1.33'])
+        ->and($kept([$r('= 1.33', 'Boost:Boost'), $r('*', 'boost:boost_regex_library')], 'BOOST'))->toBe(['= 1.33'])
+        ->and($kept([$r('< 2.5', 'prasathmani:tiny_file_manager'), $r('*', 'prasathmani:tiny_file_manager_pro')], 'prasathmani/tinyfilemanager'))->toBe(['< 2.5'])
+        // Unchanged: the fuzzy match is still the fallback when no range names the package itself …
+        ->and($kept([$r('< 2.17.0', 'apache:log4j-core')], 'log4j'))->toBe(['< 2.17.0'])
+        ->and($kept([$r('*', 'boost:boost_regex_library')], 'boost'))->toBe(['*'])
+        // … only other products is still "can't tell", and untagged ranges still all count.
+        ->and($kept([$r('< 11', 'apple:macos')], 'boost'))->toBe([])
+        ->and($kept([$r('< 1.0'), $r('>= 2.0, < 2.1')], 'boost'))->toBe(['< 1.0', '>= 2.0, < 2.1'])
+        ->and(VersionRange::exactProduct('boost:boost', 'boost'))->toBeTrue()
+        ->and(VersionRange::exactProduct('boost:boost_regex_library', 'boost'))->toBeFalse()
+        ->and(VersionRange::exactProduct('', 'boost'))->toBeFalse();
+});
+
+it('judges a log4j query by log4j, a log4j-core query by log4j-core, in one record', function () {
+    $ranges = [
+        ['range' => '>= 2.0, < 2.15.0', 'product' => 'apache:log4j', 'source' => 'test'],
+        ['range' => '< 2.17.0', 'product' => 'apache:log4j-core', 'source' => 'test'],
+    ];
+
+    expect(VersionRange::isVulnerable('2.16.0', VersionRange::relevantTo($ranges, 'log4j')))->toBeFalse()
+        ->and(VersionRange::isVulnerable('2.16.0', VersionRange::relevantTo($ranges, 'org.apache.logging.log4j:log4j-core')))->toBeTrue();
 });
 
 it('lets an unbounded match speak only for its own product, not blank the whole record', function () {

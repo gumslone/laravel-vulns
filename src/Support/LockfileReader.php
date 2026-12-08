@@ -72,15 +72,22 @@ final class LockfileReader
         };
 
         // v2/v3: a flat map keyed by install path ("node_modules/a/node_modules/@scope/b").
+        // An alias ("str": "npm:string-width@4") is installed under the
+        // alias, and its entry's `name` is the real package.
         foreach (is_array($lock['packages'] ?? null) ? $lock['packages'] : [] as $path => $entry) {
             if (is_string($path) && ($at = strrpos($path, 'node_modules/')) !== false) {
-                $add(substr($path, $at + strlen('node_modules/')), $entry);
+                $real = is_array($entry) && is_string($entry['name'] ?? null) ? trim($entry['name']) : '';
+                $add($real !== '' ? $real : substr($path, $at + strlen('node_modules/')), $entry);
             }
         }
 
-        // v1 (and the v2 compatibility block): nested `dependencies`.
+        // v1 (and the v2 compatibility block): nested `dependencies`, where
+        // an alias's version is "npm:string-width@4.2.3".
         $walk = function (array $dependencies) use (&$walk, $add): void {
             foreach ($dependencies as $name => $entry) {
+                if (is_array($entry) && preg_match('/^npm:(@?[^@]+)@(\d.*)$/', (string) ($entry['version'] ?? ''), $alias)) {
+                    [$name, $entry['version']] = [$alias[1], $alias[2]];
+                }
                 $add((string) $name, $entry);
                 if (is_array($entry['dependencies'] ?? null)) {
                     $walk($entry['dependencies']);

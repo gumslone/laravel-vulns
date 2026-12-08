@@ -100,10 +100,18 @@ class NvdSource extends AbstractSource
     public function queryPackage(PackageData $package): array
     {
         $cpe = $this->resolveLookupCpe($package);
-        if (! $cpe) {
-            return [];
-        }
 
+        return $cpe ? $this->lookup($package, $cpe, []) : [];
+    }
+
+    /**
+     * The CVEs affecting one package, looked up by its product CPE.
+     *
+     * @param  array<int, int|string>  $keys  the queryBatch input key(s) a truncated answer is reported against
+     * @return VulnerabilityData[]
+     */
+    private function lookup(PackageData $package, string $cpe, array $keys): array
+    {
         // The lookup is by product (the match string carries no version), so
         // one answer serves every version of it — and anonymous NVD access is
         // throttled to a request every six seconds.
@@ -131,18 +139,29 @@ class NvdSource extends AbstractSource
                     'query' => ['virtualMatchString' => $matchString, 'startIndex' => $startIndex],
                 ]);
                 $data = $this->decode($response, "NVD query for {$package->name}");
+                // A body without the vulnerabilities list is no answer, not "no CVEs".
+                if (! is_array($data['vulnerabilities'] ?? null)) {
+                    throw new \RuntimeException("NVD query for {$package->name}: the response carried no vulnerabilities list");
+                }
 
-                $items = $data['vulnerabilities'] ?? [];
+                $items = $data['vulnerabilities'];
                 foreach ($items as $item) {
                     if (is_array($item['cve'] ?? null)) {
                         $cves[] = $item['cve'];
                     }
                 }
 
-                // NVD 2.0 pages via totalResults/startIndex; an empty page
-                // also ends the walk in case the server miscounts totalResults.
+                // NVD 2.0 pages via totalResults/startIndex.
                 $startIndex += count($items);
-                if ($items === [] || $startIndex >= (int) ($data['totalResults'] ?? 0)) {
+                $total = (int) ($data['totalResults'] ?? 0);
+                if ($items === [] && $startIndex < $total) {
+                    // An empty page before the reported total: the rest was
+                    // never delivered. Incomplete — reported, never cached.
+                    $this->warn("results for {$package->name} ended at {$startIndex} of {$total} CVEs (empty page)", [], $keys);
+
+                    return $affecting($cves);
+                }
+                if ($items === [] || $startIndex >= $total) {
                     // A product with thousands of CVEs is too heavy to keep around.
                     if (count($cves) <= (int) $this->config('result_cache_max', 500)) {
                         $this->cacheLookup($matchString, $cves);
@@ -159,7 +178,7 @@ class NvdSource extends AbstractSource
             throw new \RuntimeException("NVD query failed for {$package->name}: {$e->getMessage()}", 0, $e);
         }
 
-        $this->warn("results for {$package->name} truncated at {$startIndex} CVEs (max_pages={$maxPages})");
+        $this->warn("results for {$package->name} truncated at {$startIndex} CVEs (max_pages={$maxPages})", [], $keys);
 
         return $affecting($cves);
     }
@@ -169,11 +188,41 @@ class NvdSource extends AbstractSource
         return $this->resolveLookupCpe($package) !== null;
     }
 
+    /**
+     * One lookup per package. A package whose lookup fails (after the
+     * retries) is reported against its own key while the others keep their
+     * answers; only when every lookup failed is NVD itself down (thrown).
+     */
     public function queryBatch(array $packages): array
     {
         $results = [];
+        $failures = [];
+        $attempted = 0;
         foreach ($packages as $key => $package) {
-            $results[$key] = $this->queryPackage($package);
+            $results[$key] = [];
+            $cpe = $this->resolveLookupCpe($package);
+            if (! $cpe) {
+                continue;
+            }
+            $attempted++;
+            try {
+                $results[$key] = $this->lookup($package, $cpe, [$key]);
+            } catch (\RuntimeException $e) {
+                $failures[$key] = $e->getMessage();
+            }
+        }
+
+        if ($failures !== []) {
+            if (count($failures) === $attempted) {
+                throw new \RuntimeException(count($failures) === 1 ? (string) reset($failures) : sprintf(
+                    'NVD: all %d package lookups failed: %s', count($failures), reset($failures),
+                ));
+            }
+            $this->warn(
+                sprintf('%d of %d package lookups failed: %s', count($failures), $attempted, reset($failures)),
+                ['packages' => array_map(fn ($key) => $packages[$key]->name, array_keys($failures))],
+                array_keys($failures),
+            );
         }
 
         return $results;
@@ -189,6 +238,7 @@ class NvdSource extends AbstractSource
         if (! $this->knowsId($vulnId)) {
             return null;
         }
+        $vulnId = trim($vulnId);
 
         try {
             $this->throttle();
@@ -273,18 +323,30 @@ class NvdSource extends AbstractSource
      */
     private function versionIsAffected(array $cve, PackageData $package, ?string $lookupCpe = null): bool
     {
+        $ranges = $this->configurationRanges($cve['configurations'] ?? []);
+        $cpe = $lookupCpe !== null ? $this->cpeResolver->parse23($lookupCpe) : [];
+
+        // Every range for the product bound to another language runtime
+        // (target_sw "ruby" for a PyPI package): a same-named library of
+        // another ecosystem — not this package, whatever its version.
+        $lookupProduct = trim((string) ($cpe['product'] ?? '')) !== '' ? (string) $cpe['product'] : $package->name;
+        if (VersionRange::onlyOtherPlatforms($ranges, $lookupProduct, $package->ecosystem)) {
+            return false;
+        }
+
         if (! $package->version) {
             return true; // no version to judge — keep and let assessment decide
         }
 
-        $ranges = $this->configurationRanges($cve['configurations'] ?? []);
-
         // Judge by the queried product's own ranges: a sibling product's
         // "< 9.0.0" says nothing about this one. (When no vulnerable match
         // names it — a platform-only match — every range is considered.)
-        $cpe = $lookupCpe !== null ? $this->cpeResolver->parse23($lookupCpe) : [];
         $product = strtolower(($cpe['vendor'] ?? '').':'.($cpe['product'] ?? ''));
         $own = array_values(array_filter($ranges, fn (array $r) => $r['product'] === $product));
+        if ($own !== []) {
+            // Ranges bound to another runtime speak for that runtime's library.
+            $own = VersionRange::relevantTo($own, $lookupProduct, $package->ecosystem) ?: $own;
+        }
 
         // VersionRange is fail-safe where raw version_compare is not: it
         // refuses to order "1.1.1k" or "5.3.0.RELEASE" rather than sort them

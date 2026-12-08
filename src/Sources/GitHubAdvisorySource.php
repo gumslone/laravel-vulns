@@ -33,7 +33,9 @@ class GitHubAdvisorySource extends AbstractSource
         'golang' => 'GO',
         'cargo' => 'RUST',
         'gem' => 'RUBYGEMS',
-        'cocoapods' => 'SWIFT', // closest supported; CocoaPods itself is unsupported
+        // No 'cocoapods': GitHub has no CocoaPods ecosystem, and SWIFT
+        // advisories name packages "github.com/owner/repo", which a pod name
+        // never matches — mapped, every pod read as clean instead of skipped.
         'swift' => 'SWIFT',
         'pub' => 'PUB',
         'hex' => 'ERLANG',
@@ -150,6 +152,10 @@ class GitHubAdvisorySource extends AbstractSource
         $requested = 0;
         $firstReason = null;
         $registryKeys = array_keys($pending);
+        // key => ghsaId => {advisory, ranges, fixed}: securityVulnerabilities
+        // answers one node per (advisory, vulnerable range), possibly across
+        // pages — grouped, so one advisory is ONE record carrying every range.
+        $nodesByKey = [];
 
         // Each round fetches one page per pending package concurrently;
         // packages with further pages carry their cursor into the next round.
@@ -174,7 +180,7 @@ class GitHubAdvisorySource extends AbstractSource
 
             $pool = new Pool($this->http, $requests(), [
                 'concurrency' => (int) $this->config('max_concurrency', 8),
-                'fulfilled' => function ($response, $key) use (&$results, &$next, &$graphqlErrors, $packages) {
+                'fulfilled' => function ($response, $key) use (&$nodesByKey, &$next, &$graphqlErrors, $packages) {
                     $data = json_decode($response->getBody()->getContents(), true);
 
                     // A GraphQL error (RATE_LIMITED, …) or an unreadable body
@@ -194,9 +200,10 @@ class GitHubAdvisorySource extends AbstractSource
 
                     $result = $data['data']['securityVulnerabilities'] ?? [];
 
+                    $nodesByKey[$key] ??= [];
                     foreach ($result['nodes'] ?? [] as $node) {
-                        if ($vuln = $this->parseNode($node, $packages[$key]->ecosystem)) {
-                            $results[$key][] = $vuln;
+                        if (is_array($node)) {
+                            $this->collectNode($nodesByKey[$key], $node, $packages[$key]->ecosystem);
                         }
                     }
 
@@ -225,6 +232,14 @@ class GitHubAdvisorySource extends AbstractSource
             throw new \RuntimeException(sprintf(
                 'GitHub Advisory: %d of %d requests failed: %s', $failed, $requested, $firstReason,
             ));
+        }
+
+        foreach ($nodesByKey as $key => $advisories) {
+            foreach ($advisories as $group) {
+                if ($vuln = $this->parseAdvisory($group['advisory'], $group['ranges'], $group['fixed'])) {
+                    $results[$key][] = $vuln;
+                }
+            }
         }
 
         // A GraphQL-level failure (rate limit, bad query): when nothing at all
@@ -422,23 +437,40 @@ class GitHubAdvisorySource extends AbstractSource
         return $this->decode($response, 'GitHub GraphQL');
     }
 
-    private function parseNode(array $node, string $ecosystem): ?VulnerabilityData
+    /**
+     * File one securityVulnerabilities node under its advisory: the range
+     * (with its first patched version) joins the advisory's other ranges.
+     *
+     * @param  array<string, array<string, mixed>>  $groups  ghsaId => {advisory, ranges, fixed}
+     */
+    private function collectNode(array &$groups, array $node, string $ecosystem): void
     {
         $advisory = $node['advisory'] ?? null;
-        if (! $advisory) {
-            return null;
+        if (! is_array($advisory) || empty($advisory['ghsaId'])) {
+            return;
         }
 
+        $ghsa = (string) $advisory['ghsaId'];
+        $groups[$ghsa] ??= ['advisory' => $advisory, 'ranges' => [], 'fixed' => []];
+
+        $fixed = $node['firstPatchedVersion']['identifier'] ?? null;
         $range = array_filter([
             'range' => $node['vulnerableVersionRange'] ?? null,
-            'fixed' => $node['firstPatchedVersion']['identifier'] ?? null,
+            'fixed' => $fixed,
             'ecosystem' => $ecosystem,
         ]);
-
-        return $this->parseAdvisory($advisory, [$range], $node['firstPatchedVersion']['identifier'] ?? null);
+        if (! in_array($range, $groups[$ghsa]['ranges'], true)) {
+            $groups[$ghsa]['ranges'][] = $range;
+        }
+        if (is_string($fixed) && $fixed !== '' && ! in_array($fixed, $groups[$ghsa]['fixed'], true)) {
+            $groups[$ghsa]['fixed'][] = $fixed;
+        }
     }
 
-    private function parseAdvisory(array $advisory, array $ranges, ?string $fixedVersion): ?VulnerabilityData
+    /**
+     * @param  string|string[]|null  $fixedVersions  the first patched version(s), one per vulnerable range
+     */
+    private function parseAdvisory(array $advisory, array $ranges, string|array|null $fixedVersions): ?VulnerabilityData
     {
         if (empty($advisory['ghsaId'])) {
             return null;
@@ -457,6 +489,8 @@ class GitHubAdvisorySource extends AbstractSource
         $scoreOf = fn (array $cvss): ?float => isset($cvss['score']) && $cvss['score'] > 0 ? (float) $cvss['score'] : null;
         $cvssScore = $scoreOf($v3);
         $cvssV4Score = $scoreOf($v4);
+
+        $fixedVersions = array_values(array_filter((array) $fixedVersions, fn ($v) => is_string($v) && $v !== ''));
 
         $severity = ($cvssV4Score ?? $cvssScore) !== null
             ? SeverityLevel::fromCvssScore($cvssV4Score ?? $cvssScore)
@@ -477,8 +511,8 @@ class GitHubAdvisorySource extends AbstractSource
             affectedRanges: $ranges,
             references: array_map(fn ($r) => ['type' => null, 'url' => $r['url'] ?? ''], $advisory['references'] ?? []),
             cwes: array_column($advisory['cwes']['nodes'] ?? [], 'cweId'),
-            isFixed: $fixedVersion !== null,
-            fixedVersions: $fixedVersion ? [$fixedVersion] : [],
+            isFixed: $fixedVersions !== [],
+            fixedVersions: $fixedVersions,
             sourcePublishedAt: isset($advisory['publishedAt']) ? new \DateTime($advisory['publishedAt']) : null,
             sourceModifiedAt: isset($advisory['updatedAt']) ? new \DateTime($advisory['updatedAt']) : null,
             sourceUrl: $advisory['permalink'] ?? (isset($advisory['ghsaId']) ? 'https://github.com/advisories/'.$advisory['ghsaId'] : null),

@@ -116,8 +116,16 @@ class ShodanCvedbSource extends AbstractSource
 
                         return;
                     }
+                    // A 200 without the `cves` list (`{"detail": "rate limit
+                    // exceeded"}`) is an answer to nothing — not "no CVEs".
+                    if (! is_array($data['cves'] ?? null)) {
+                        $failed++;
+                        $firstReason ??= 'the response carried no cves list'.(is_scalar($data['detail'] ?? null) ? ': '.$data['detail'] : '');
 
-                    $items = is_array($data['cves'] ?? null) ? $data['cves'] : [];
+                        return;
+                    }
+
+                    $items = $data['cves'];
                     $itemsByProduct[$product] = array_merge($itemsByProduct[$product], $items);
 
                     if (count($items) < $limit) {
@@ -188,6 +196,7 @@ class ShodanCvedbSource extends AbstractSource
         if (! $this->knowsId($vulnId)) {
             return null;
         }
+        $vulnId = trim($vulnId);
 
         try {
             $response = $this->http->get('cve/'.rawurlencode($vulnId));

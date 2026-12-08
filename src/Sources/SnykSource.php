@@ -94,9 +94,13 @@ class SnykSource extends AbstractSource
 
         for ($round = 0; $pending !== []; $round++) {
             if ($round >= $maxPages) {
-                $this->log('warning', '[vulns] Snyk pagination cap reached — results truncated', [
-                    'packages' => count($pending),
-                ]);
+                // The packages still paging have more issues than were read:
+                // their results are incomplete and must not read as covered.
+                $this->warn(
+                    sprintf('results for %d package(s) truncated at %d pages (max_pages=%d)', count($pending), $maxPages, $maxPages),
+                    ['packages' => array_map(fn ($key) => $packages[$key]->name, array_keys($pending))],
+                    array_keys($pending),
+                );
 
                 break;
             }

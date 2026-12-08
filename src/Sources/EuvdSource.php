@@ -134,7 +134,7 @@ class EuvdSource extends AbstractSource
 
             $pool = new Pool($this->http, $requests(), [
                 'concurrency' => (int) $this->config('max_concurrency', 8),
-                'fulfilled' => function ($response, $term) use (&$itemsByIdentity, &$seen, &$next, &$failed, &$firstReason, &$tooMany, $pending, $identitiesByTerm, $identities, $hints, $pageSize, $maxPages) {
+                'fulfilled' => function ($response, $term) use (&$itemsByIdentity, &$seen, &$next, &$failed, &$firstReason, &$tooMany, &$truncated, $pending, $identitiesByTerm, $identities, $hints, $keysByIdentity, $pageSize, $maxPages) {
                     $data = json_decode($response->getBody()->getContents(), true);
 
                     // A 200 whose body isn't the expected JSON (the SPA's HTML
@@ -164,6 +164,19 @@ class EuvdSource extends AbstractSource
 
                     $total = is_numeric($data['total'] ?? null) ? (int) $data['total'] : null;
                     $more = $total !== null ? $seen[$term] < $total : count($items) >= $pageSize;
+                    if ($items === [] && $more && $total !== null) {
+                        // An empty page before the reported total: the rest
+                        // was never delivered — incomplete, and not cached.
+                        foreach ($identitiesByTerm[$term] as $identity) {
+                            $truncated[$identity] = true;
+                            $this->warn(
+                                sprintf('results for "%s" ended at %d of %d records (empty page %d)', $term, $seen[$term], $total, $pending[$term]),
+                                [], $keysByIdentity[$identity],
+                            );
+                        }
+
+                        return;
+                    }
                     if ($items === [] || ! $more) {
                         return;
                     }
@@ -205,7 +218,7 @@ class EuvdSource extends AbstractSource
             foreach ($identitiesByTerm[$term] as $identity) {
                 foreach ($this->vendorSearches($identities[$identity], $hints[$identity]) as $vendor) {
                     try {
-                        [$items, $complete] = $this->searchByVendor((string) $term, $vendor, $pageSize, $maxPages);
+                        [$items, $complete, $endedEarly] = $this->searchByVendor((string) $term, $vendor, $pageSize, $maxPages);
                         $requested++;
                     } catch (\Throwable $e) {
                         $failed++;
@@ -221,10 +234,13 @@ class EuvdSource extends AbstractSource
                         }
                     }
                     if (! $complete) {
-                        // Even the vendor's share is too large to read.
+                        // Even the vendor's share is too large to read — or
+                        // the server stopped short of the total it reported.
                         $truncated[$identity] = true;
                         $this->warn(
-                            sprintf('results for "%s" (vendor "%s") truncated at %d records of %s (max_pages=%d)', $term, $vendor, $maxPages * $pageSize, $total ?? 'unknown', $maxPages),
+                            $endedEarly
+                                ? sprintf('results for "%s" (vendor "%s") ended at %d records, short of the reported total (empty page)', $term, $vendor, count($items))
+                                : sprintf('results for "%s" (vendor "%s") truncated at %d records of %s (max_pages=%d)', $term, $vendor, $maxPages * $pageSize, $total ?? 'unknown', $maxPages),
                             [], $keysByIdentity[$identity],
                         );
                     }
@@ -317,7 +333,7 @@ class EuvdSource extends AbstractSource
     /**
      * Every record for a product term whose vendor contains `$vendor`.
      *
-     * @return array{0: array<int, mixed>, 1: bool} [records, whether all of them were read]
+     * @return array{0: array<int, mixed>, 1: bool, 2: bool} [records, whether all of them were read, whether an empty page came before the reported total]
      */
     private function searchByVendor(string $term, string $vendor, int $pageSize, int $maxPages): array
     {
@@ -332,12 +348,19 @@ class EuvdSource extends AbstractSource
 
             $items = array_merge($items, $data['items']);
             $total = is_numeric($data['total'] ?? null) ? (int) $data['total'] : null;
-            if ($data['items'] === [] || ($total !== null ? count($items) >= $total : count($data['items']) < $pageSize)) {
-                return [$items, true];
+            if ($total !== null && count($items) >= $total) {
+                return [$items, true, false];
+            }
+            if ($data['items'] === []) {
+                // Empty before the reported total: the rest never came.
+                return [$items, $total === null, $total !== null];
+            }
+            if ($total === null && count($data['items']) < $pageSize) {
+                return [$items, true, false];
             }
         }
 
-        return [$items, false];
+        return [$items, false, false];
     }
 
     /**
@@ -562,54 +585,33 @@ class EuvdSource extends AbstractSource
     }
 
     /**
-     * Constraint string ("＞= a, < b" grammar VersionRange understands) from
+     * Constraint string (">= a, < b" grammar VersionRange understands) from
      * one EUVD product_version text, or null when the text doesn't parse.
      *
      * Observed live grammar (start bound then bounded end, Unicode or ASCII
      * operators; prefixes are module names, not versions):
-     *   "2.13.1 <2.25.5"      → ">= 2.13.1, < 2.25.5"
-     *   "0 ≤1.8.3"            → "<= 1.8.3"
-     *   "log4j-core <2.17.1"  → "< 2.17.1"
-     *   "log4j-core 2.13.0"   → "= 2.13.0"
-     *   "Apache Log4j 1.2.x"  → ">= 1.2, < 1.3"
+     *   "2.13.1 <2.25.5"            → ">= 2.13.1, < 2.25.5"
+     *   "0 ≤1.8.3"                  → "<= 1.8.3"
+     *   "log4j-core <2.17.1"        → "< 2.17.1"
+     *   "log4j-core 2.13.0"         → "= 2.13.0"
+     *   "Apache Log4j 1.2.x"        → ">= 1.2, < 1.3"
+     *   "Apache Tomcat 8", "5.1"    → the release line (">= 8, < 9")
+     *   "before 2.17.1"             → "< 2.17.1" (also "prior to", "below")
+     *   "through 2.17.1"            → "<= 2.17.1" (also "up to", "until")
+     *   "2.0.0 - 2.17.0", "1 to 2"  → ">= 2.0.0, <= 2.17.0"
+     *   "2.0 and later"             → ">= 2.0"
+     *
+     * Anything else — prose that merely ENDS in a version — is null: read as
+     * an exact pin, "fixed in 2.17.1" would clear every other version.
      */
     private static function constraintFromText(string $text): ?string
     {
-        // Normalise Unicode comparison operators.
-        $text = str_replace(['≤', '≥', '＜', '＞'], ['<=', '>=', '<', '>'], trim($text));
+        // Normalise Unicode comparison operators and spacing.
+        $text = str_replace(['≤', '≥', '＜', '＞', '–', '—'], ['<=', '>=', '<', '>', '-', '-'], trim($text));
+        $text = rtrim((string) preg_replace('/\s+/u', ' ', $text), ' ,;');
 
-        $version = '\d+(?:[.\-+][0-9A-Za-z.\-+]*)?';
-
-        // "<start> <op><end>" or "<module-name> <op><end>" or bare "<op><end>"
-        if (preg_match("/^(.*?)\s*(<=|>=|<|>)\s*({$version})$/u", $text, $m)) {
-            // "1.7.0, < 1.16.0" — the comma is punctuation, not part of the
-            // version; left on, the lower bound was lost and the range read
-            // as "everything below 1.16.0".
-            $prefix = rtrim(trim($m[1]), " ,;\t");
-            $clauses = [];
-            // The prefix is a lower bound only when it IS a version; module
-            // names ("log4j-core") and vendor prose are dropped. "0" means
-            // "from the beginning" — always true, so omitted.
-            if ($prefix !== '' && $prefix !== '0' && preg_match("/^{$version}\$/u", $prefix)) {
-                $clauses[] = ">= {$prefix}";
-            }
-            $clauses[] = "{$m[2]} {$m[3]}";
-
-            return implode(', ', $clauses);
-        }
-
-        // Trailing x-wildcard: "… 1.2.x" → the whole 1.2 line.
-        if (preg_match('/(^|\s)(\d+(?:\.\d+)*)\.[x*](?:$|\s)/iu', $text, $m)) {
-            $parts = explode('.', $m[2]);
-            $parts[count($parts) - 1] = (string) ((int) end($parts) + 1);
-
-            return ">= {$m[2]}, < ".implode('.', $parts);
-        }
-
-        // A single exact version, possibly behind a module-name prefix.
-        if (preg_match("/^(?:.*\s)?({$version})\$/u", $text, $m)) {
-            return "= {$m[1]}";
-        }
+        $version = 'v?\d+(?:[.\-+][0-9A-Za-z.\-+]*)?';
+        $bare = fn (string $v): string => ltrim($v, 'vV');
 
         // Old records enumerate hyphen-joined release tags: "openssl-1.1.0a",
         // "openssl-1.0.2j" — name segments (letter-led) then the version,
@@ -618,7 +620,109 @@ class EuvdSource extends AbstractSource
             return "= {$m[1]}";
         }
 
+        // "<start> <op><end>" or "<module-name> <op><end>" or bare "<op><end>"
+        if (preg_match("/^(.*?)\s*(<=|>=|<|>)\s*({$version})$/u", $text, $m)) {
+            // "1.7.0, < 1.16.0" — the comma is punctuation, not part of the
+            // version; left on, the lower bound was lost and the range read
+            // as "everything below 1.16.0".
+            $prefix = self::withoutName(rtrim(trim($m[1]), " ,;\t"));
+            $clauses = [];
+            // What is left of the prefix after the module name must be a
+            // lower bound or nothing. "0" means "from the beginning" —
+            // always true, so omitted.
+            if ($prefix !== '' && $prefix !== '0') {
+                if (! preg_match("/^(?:(>=|>)\s*)?({$version})$/u", $prefix, $low)) {
+                    return null; // prose before the bound: unreadable
+                }
+                $clauses[] = ($low[1] !== '' ? $low[1] : '>=').' '.$bare($low[2]);
+            }
+            $clauses[] = "{$m[2]} ".$bare($m[3]);
+
+            return implode(', ', $clauses);
+        }
+
+        // Past the module name, what is left must be one of the forms below.
+        $rest = self::withoutName($text);
+        if ($rest === '') {
+            return null;
+        }
+
+        // Trailing x-wildcard: "1.2.x" (after an optional "1.2") → the whole 1.2 line.
+        if (preg_match("/^(?:{$version}\s+)?v?(\d+(?:\.\d+)*)\.[x*]$/iu", $rest, $m)) {
+            return self::releaseLine($m[1]);
+        }
+
+        // "[from] [A] before|prior to|below … B" → exclusive upper bound;
+        // "[from] [A] through|up to|until|to|- B" → inclusive.
+        $exclusive = 'before|prior to|below|under|earlier than|lower than|less than|older than|up to but not including|up to but excluding|up to and excluding';
+        $inclusive = 'through|thru|up to and including|up to|until|till|to|-';
+        if (preg_match("/^(?:(?:from|since|versions?)\s+)?(?:({$version})\s*)?({$exclusive}|{$inclusive})\s*({$version})$/iu", $rest, $m)) {
+            $op = preg_match("/^(?:{$exclusive})$/i", strtolower($m[2])) ? '<' : '<=';
+            if ($m[1] === '' && in_array(strtolower($m[2]), ['to', '-'], true)) {
+                return null; // "to 2.0" / "- 2.0" without a start: not a range we know
+            }
+            $low = $bare($m[1]);
+
+            return ($low !== '' && $low !== '0' ? ">= {$low}, " : '')."{$op} ".$bare($m[3]);
+        }
+
+        // "2.17.0 and earlier" → inclusive upper bound.
+        if (preg_match("/^({$version})\s+(?:and|or)\s+(?:earlier|prior|below|lower|older)$/iu", $rest, $m)) {
+            return '<= '.$bare($m[1]);
+        }
+
+        // "2.0 and later" / "since 2.0" / "from 2.0 onwards" → open-ended start.
+        if (preg_match("/^(?:(?:from|since)\s+)?({$version})\s+(?:and|or)\s+(?:later|above|newer|higher|greater)$/iu", $rest, $m)
+            || preg_match("/^(?:from|since)\s+({$version})(?:\s+(?:onwards?|on))?$/iu", $rest, $m)) {
+            return '>= '.$bare($m[1]);
+        }
+
+        // A name and one version. A bare major or major.minor ("Apache
+        // Tomcat 8", "5.1") names a release LINE, not one build — "= 8"
+        // would clear 8.5.0.
+        if (preg_match("/^(?:versions?\s+)?({$version})$/iu", $rest, $m)) {
+            $v = $bare($m[1]);
+            if (preg_match('/^\d+(?:\.\d+)?$/', $v)) {
+                return self::releaseLine($v);
+            }
+
+            return "= {$v}";
+        }
+
         return null;
+    }
+
+    /**
+     * The text without a leading product/module name: the letter-led words
+     * before the first version-, operator- or keyword-token ("Apache Log4j
+     * before 2.17.1" → "before 2.17.1"). What follows is left to the
+     * caller's patterns, which reject anything they do not know.
+     */
+    private static function withoutName(string $text): string
+    {
+        $keywords = ['before', 'prior', 'below', 'under', 'earlier', 'lower', 'less', 'older', 'through', 'thru',
+            'up', 'until', 'till', 'to', 'from', 'since', 'and', 'or', 'later', 'above', 'newer', 'higher', 'greater',
+            'after', 'including', 'excluding', 'inclusive', 'exclusive', 'except', 'not', 'fixed', 'versions', 'version',
+            'onward', 'onwards', 'on', 'than', 'but'];
+        $tokens = $text === '' ? [] : explode(' ', $text);
+        $i = 0;
+        while (isset($tokens[$i])
+            && preg_match('/^[A-Za-z_@(][^\s]*$/u', $tokens[$i])
+            && ! preg_match('/^v\d/i', $tokens[$i])
+            && ! in_array(strtolower($tokens[$i]), $keywords, true)) {
+            $i++;
+        }
+
+        return implode(' ', array_slice($tokens, $i));
+    }
+
+    /** "8" → ">= 8, < 9"; "5.1" → ">= 5.1, < 5.2". */
+    private static function releaseLine(string $version): string
+    {
+        $parts = explode('.', $version);
+        $parts[count($parts) - 1] = (string) ((int) end($parts) + 1);
+
+        return ">= {$version}, < ".implode('.', $parts);
     }
 
     /**

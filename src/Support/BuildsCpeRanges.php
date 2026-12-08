@@ -21,7 +21,7 @@ trait BuildsCpeRanges
      * `product` ("vendor:product") lets a consumer judge only the ranges of
      * the product it asked about.
      *
-     * @return array<int, array{range: string, product: string, source: string}>
+     * @return array<int, array{range: string, product: string, source: string, platform?: string}>
      */
     protected function configurationRanges(array $configurations): array
     {
@@ -50,18 +50,28 @@ trait BuildsCpeRanges
                         if ($version === '*' || $version === '-' || $version === '') {
                             $clauses[] = '*';
                         } else {
-                            // The update component carries letter/patch
-                            // releases ("1.1.1" + "k"); "*"/"-" mean none.
-                            $update = $cpe[6] ?? '*';
-                            $clauses[] = '= '.$version.(in_array($update, ['*', '-', ''], true) ? '' : $update);
+                            // The update component carries letter releases
+                            // ("1.1.1" + "k" → 1.1.1k) and pre-releases
+                            // ("2.0.0" + "beta2" → 2.0.0-beta2, the spelling
+                            // installed versions use); "*"/"-" mean none.
+                            $update = stripslashes($cpe[6] ?? '*');
+                            $clauses[] = '= '.$version.match (true) {
+                                in_array($update, ['*', '-', ''], true) => '',
+                                (bool) preg_match('/^[a-z]$/i', $update) => $update,
+                                default => '-'.$update,
+                            };
                         }
                     }
 
+                    // target_sw (field 10): the runtime the match is bound
+                    // to — "ruby" makes msgpack:msgpack the Ruby gem, not
+                    // the PyPI package (VersionRange::relevantTo()).
+                    $platform = strtolower(stripslashes($cpe[10] ?? ''));
                     $ranges[] = [
                         'range' => implode(', ', $clauses),
                         'product' => strtolower(($cpe[3] ?? '').':'.($cpe[4] ?? '')),
                         'source' => $this->name(),
-                    ];
+                    ] + (in_array($platform, ['', '*', '-'], true) ? [] : ['platform' => $platform]);
                 }
             }
         }

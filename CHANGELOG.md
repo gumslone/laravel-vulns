@@ -1,5 +1,101 @@
 # Changelog
 
+## 1.23.2
+
+A full review of the package found a set of false negatives (vulnerable versions cleared)
+and failed answers that read as "no vulnerabilities". All are fixed here, each with a
+regression test.
+
+### Added
+- **Ranges carry the CPE platform.** NVD-shaped ranges (`NvdSource`, `VulnCheckSource`,
+  CVE-Search / Vulnerability-Lookup) and CVE 5 `affected[]` entries whose `cpes` agree on a
+  `target_sw` now carry `platform` (e.g. `ruby`).
+- `VersionRange::relevantTo()` takes an optional `$ecosystem` and leaves out ranges bound to
+  another language's runtime. `VersionRange::onlyOtherPlatforms()` says when every range
+  naming the package is for another language (provably not affected).
+- `VersionRange::fixedVersionsFor()`: a package's own fix versions out of a multi-package
+  advisory's pooled list. `VulnerabilityData::affects()` and `recommendedFix()` take an
+  optional package name / ecosystem and use both.
+
+### Fixed — vulnerable versions that were cleared
+- **Same-vendor siblings only.** Reported with a patch by a consumer: CVE-2008-0171 was
+  reported for every Boost version, because NVD's unbounded `boost:boost_regex_library`
+  counted as Boost. When a tagged range names the package exactly (new
+  `VersionRange::exactProduct()`), it now displaces loose matches **of its own vendor**;
+  same-named products of other vendors stay relevant (`vercel:next.js` for `next`). The loose
+  match is still the fallback when nothing names the package itself. Measured on a live
+  inventory: lodash 4.17.20 is no longer reported for CVE-2026-2950 (decided by the sibling
+  `lodash.unset`). Corrects 1.23.1's expectation for Boost 1.83.0.
+- **Debian/Ubuntu revisions** such as `2.9.13+dfsg-1ubuntu0.1` were stripped as semver build
+  metadata and compared equal to their fixed revision. Such versions are now "can't tell".
+- **Pre-release tags that ecosystems order differently** (`dev` / `nightly` / `canary` vs
+  `alpha` / `beta`, `rc` vs `cr`, upper- vs lower-case) are no longer ordered.
+- **Range syntax read as "not affected":** `|` / `||` alternatives written with comma clauses
+  (`>=6,<6.1|>=5.5,<5.5.21`); equality clauses that cannot be compared (`== 5.5.*`,
+  `= 1.0 || = 1.1`, `=<`, `=>`, `===`, PEP 440 spellings); a partial version among
+  alternatives (`5.4 || 5.5` now covers both lines); an advisory's bare `5.5` judged against an
+  installed constraint (`^5.5.3`).
+- **NVD CPE pins with an update component** (`2.0.0` + `beta2`) now read `= 2.0.0-beta2`, the
+  way installed pre-releases are spelled.
+- **EUVD version text:** "before / prior to 2.17.1", "through / up to 2.17.1",
+  "2.0.0 - 2.17.0", "1.0 to 2.0" were pinned to the last version and cleared every other one;
+  "Tomcat 8" or "5.1" was one exact version instead of the release line. Prose that cannot be
+  read now keeps the advisory.
+- **CVE 5 `defaultStatus: "affected"`** (the Linux-kernel CNA pattern) was narrowed to the
+  listed versions; such entries are now "can't tell".
+- **GitHub Advisory:** one advisory with several vulnerable ranges for a package was split
+  into one record per range, and the merge kept one range. It is now a single record with
+  every range and fix.
+- **Merging sources** keeps every merged record's ranges instead of the base's only.
+- **By-id range completion** (`completeRanges`) replaced every range with the lookup's; it now
+  replaces only "fix unknown" (open-ended or unreadable) ranges and never overrules a bounded
+  range from another source.
+- **One withdrawn duplicate** (a withdrawn GHSA, a rejected CVE alias) marked the whole merged
+  advisory withdrawn and `vulns:audit` hid it. A merged advisory is now withdrawn only when
+  every record is; `extra['withdrawn_by']` says who withdrew.
+- **OSV event lists that open and close at one version** (`introduced 1.0.0` +
+  `last_affected 1.0.0`) flagged every later version; they now cover exactly that version.
+- **OSV non-release versions** (`dev-master`, `1.x-dev`, `latest`, commit hashes) were sent
+  as exact versions and matched nothing; they are now queried without a version.
+- **npm lockfile aliases** (`"str": "npm:string-width@4.2.3"`) were read under the alias.
+
+### Fixed — failed or partial answers that read as "no vulnerabilities"
+- CVE-Search / Vulnerability-Lookup, Shodan CVEDB and NVD: a 200 answer without the expected
+  result list (rate-limit or error objects) is a failed lookup, and is not cached.
+- NVD, CVE-Search, EUVD: an empty page before the server's reported total marks the packages
+  incomplete and is not cached. NVD and Snyk `max_pages` truncation is attributed to the
+  packages it hit; EUVD's vendor-narrowed re-search that ends early is incomplete.
+- NVD: one failed package no longer discards the whole batch.
+- OSS Index: inputs differing only in qualifiers (`arch=amd64` / `arm64`) all get the report;
+  echoes in another spelling (Go `v1.10.0`, PyPI `_`) match; unanswered coordinates are
+  incomplete.
+- OSV: a querybatch answer with missing or too few results fails the unanswered packages.
+- `VulnSearch`: a source warning naming no package marks every package it was asked about
+  as failed.
+- CocoaPods is reported as not covered by OSV and GitHub (it was looked up under ecosystems
+  that cannot match pods, and read as clean).
+- `vulns:install --check` showed a failing source as healthy.
+
+### Fixed — other
+- **Another language's same-named library:** CVEs whose ranges are all bound to another
+  runtime (MessagePack for Ruby, CVE-2026-54522) are no longer reported for the PyPI package.
+- **Sibling package's fix:** the SARIF export, the audit's "Upgrade to" column and the
+  search's "Fixed in" column offer the package's own fix, not another package's from the same
+  OSV advisory (vite was offered Vite+'s 2.14.x).
+- `+` is part of a product name (`vite+` is not `vite`).
+- Records linked by alias completion are merged into one finding.
+- `latest()` / `refresh()` update `coverage()` too.
+- Product filtering is fast again on CVEs with thousands of ranges.
+- `fetchById()` trims the id (NVD, Shodan CVEDB, CVE-Search).
+
+### Changed
+- `vulns:audit` exits `3` (inconclusive) and names the packages when no source looked a
+  package up (a disabled `--source`, an unsupported ecosystem), even with `--ignore-errors`;
+  `vulns:search` exits `1` and its JSON gains `inconclusive`.
+- More answers are "can't tell" instead of "not affected" (unorderable Debian revisions and
+  pre-release tags, unreadable EUVD prose, `defaultStatus: affected`). The default filter
+  keeps those advisories.
+
 ## 1.23.1
 
 ### Fixed
