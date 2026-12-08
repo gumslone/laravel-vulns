@@ -1016,7 +1016,7 @@ class VulnSearch
         // from another source (a new range, a rescore, a KEV flag).
         $checksumParts = $this->checksumPartsOf($base, $other);
 
-        return $this->rememberChecksumParts(new VulnerabilityData(
+        $merged = new VulnerabilityData(
             vulnId: $vulnId,
             source: $base->source,
             summary: $base->summary ?? $other->summary,
@@ -1063,7 +1063,12 @@ class VulnSearch
             // The pooled links must come FIRST: + is left-biased, and a pair-merge
             // has already stored a (shorter) source_urls in the base's extra.
             extra: ['source_urls' => $sourceUrls] + self::withdrawnBy($base, $other) + $base->extra + $other->extra,
-        ), $checksumParts);
+        );
+
+        // A representative vector is re-derived for the merged record; the
+        // modifiers put on a part's inferred vector are not inferred, so
+        // they carry over (a source's own vector already keeps its own).
+        return $this->rememberChecksumParts($merged->withInferredModifiersOf($base, $other), $checksumParts);
     }
 
     /**

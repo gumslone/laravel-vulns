@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.23.4
+
+The last two open items from the 1.23.2 package review.
+
+### Fixed
+- **GitHub Advisories:** registry (GraphQL) paging stops at `graphql_max_pages` pages per
+  package (default 50 × 100 vulnerable ranges, `VULNS_GITHUB_GRAPHQL_MAX_PAGES`), and at a
+  cursor it already followed (A → B → A). Either way the package is reported incomplete,
+  never clean. Repository-advisory paging was already capped by `max_pages`, now also listed
+  in the config (`VULNS_GITHUB_MAX_PAGES`).
+- **Merges keep CVSS modifiers.** Temporal, environmental and supplemental metrics put on a
+  part's inferred vector survive the merge; a vector a source reported is left as it is.
+  New `VulnerabilityData::withInferredModifiersOf()`.
+
 ## 1.23.3
 
 The lower-priority findings of the 1.23.2 package review. Each fix has a regression test.

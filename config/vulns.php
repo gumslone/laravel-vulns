@@ -138,6 +138,11 @@ return [
         'enabled' => env('VULNS_GITHUB_ENABLED', true),
         'token' => env('GITHUB_TOKEN'),
         'max_concurrency' => (int) env('VULNS_GITHUB_CONCURRENCY', 8),
+        // Registry feed pages per package (× 100 vulnerable ranges); a package
+        // cut off here is reported incomplete, never clean.
+        'graphql_max_pages' => (int) env('VULNS_GITHUB_GRAPHQL_MAX_PAGES', 50),
+        // Repository advisory pages per repo (× 100 advisories).
+        'max_pages' => (int) env('VULNS_GITHUB_MAX_PAGES', 10),
     ],
 
     'nvd' => [

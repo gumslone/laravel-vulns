@@ -160,6 +160,13 @@ class GitHubAdvisorySource extends AbstractSource
         // one (none, or the one just fetched) — following it would fetch the
         // same page forever, so the lookup stops there, incomplete.
         $stalled = [];
+        // Cursors already followed per package, and the page cap: a cursor
+        // that comes back (A → B → A) or a feed that never ends must stop
+        // the lookup, incomplete, rather than loop or run unbounded.
+        $seenCursors = [];
+        $pagesFetched = [];
+        $maxPages = max(1, (int) $this->config('graphql_max_pages', 50));
+        $truncated = [];
 
         // Each round fetches one page per pending package concurrently;
         // packages with further pages carry their cursor into the next round.
@@ -184,7 +191,7 @@ class GitHubAdvisorySource extends AbstractSource
 
             $pool = new Pool($this->http, $requests(), [
                 'concurrency' => (int) $this->config('max_concurrency', 8),
-                'fulfilled' => function ($response, $key) use (&$nodesByKey, &$next, &$graphqlErrors, &$stalled, $pending, $packages) {
+                'fulfilled' => function ($response, $key) use (&$nodesByKey, &$next, &$graphqlErrors, &$stalled, &$seenCursors, &$pagesFetched, &$truncated, $maxPages, $pending, $packages) {
                     $data = json_decode($response->getBody()->getContents(), true);
 
                     // A GraphQL error (RATE_LIMITED, …) or an unreadable body
@@ -213,11 +220,18 @@ class GitHubAdvisorySource extends AbstractSource
 
                     if ($result['pageInfo']['hasNextPage'] ?? false) {
                         $cursor = $result['pageInfo']['endCursor'] ?? null;
-                        if (! is_string($cursor) || $cursor === '' || $cursor === $pending[$key]) {
+                        if (! is_string($cursor) || $cursor === '' || $cursor === $pending[$key] || isset($seenCursors[$key][$cursor])) {
                             $stalled[$key] = true;
 
                             return;
                         }
+                        $pagesFetched[$key] = ($pagesFetched[$key] ?? 0) + 1;
+                        if ($pagesFetched[$key] >= $maxPages) {
+                            $truncated[$key] = true;
+
+                            return;
+                        }
+                        $seenCursors[$key][$cursor] = true;
                         $next[$key] = $cursor;
                     }
                 },
@@ -249,6 +263,14 @@ class GitHubAdvisorySource extends AbstractSource
                 sprintf('GraphQL pagination for %d package(s) reported a next page without a new cursor — their results are incomplete', count($stalled)),
                 ['packages' => array_map(fn ($key) => $packages[$key]->name, array_keys($stalled))],
                 array_keys($stalled),
+            );
+        }
+
+        if ($truncated !== []) {
+            $this->warn(
+                sprintf('GraphQL results for %d package(s) truncated at %d pages — their results are incomplete', count($truncated), $maxPages),
+                ['packages' => array_map(fn ($key) => $packages[$key]->name, array_keys($truncated))],
+                array_keys($truncated),
             );
         }
 
